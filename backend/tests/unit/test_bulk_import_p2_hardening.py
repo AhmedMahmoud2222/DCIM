@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
+import re
 from io import BytesIO
 from pathlib import Path
-import re
 
+import pytest
 from fastapi import FastAPI, File, UploadFile
 from fastapi.responses import JSONResponse
 from httpx import ASGITransport, AsyncClient
-import pytest
 
 from app.api.bulk_import_upload_limit import BulkImportUploadLimitMiddleware
 from app.application.bulk_import.limits import MAX_BULK_IMPORT_FILE_SIZE_BYTES, MAX_BULK_IMPORT_REQUEST_BODY_BYTES
@@ -197,6 +197,39 @@ async def test_asgi_middleware_returns_413_for_forged_small_content_length():
     assert status == 413
     assert headers["content-type"].startswith("application/problem+json")
     assert consumed <= 3
+
+
+@pytest.mark.asyncio
+async def test_asgi_middleware_closes_rolled_spooled_tempfiles_on_streamed_413(monkeypatch):
+    import tempfile
+
+    import starlette.formparsers as fp
+
+    tracked: list[tempfile.SpooledTemporaryFile] = []
+    real_spooled = tempfile.SpooledTemporaryFile
+
+    def _tracking_spooled(*args, **kwargs):
+        kwargs["max_size"] = 64  # force rollover to disk well below the 512-byte limit
+        f = real_spooled(*args, **kwargs)
+        tracked.append(f)
+        return f
+
+    monkeypatch.setattr(fp, "SpooledTemporaryFile", _tracking_spooled)
+
+    mini = _make_limited_app(max_body_bytes=512)
+    ct, body = _multipart_payload(b"PK\x03\x04" + b"x" * 2048)
+    chunks = [body[i : i + 200] for i in range(0, len(body), 200)]
+    status, headers, _raw, _consumed = await _run_raw_asgi(
+        mini,
+        path="/api/v1/racks/import-jobs",
+        headers=[(b"content-type", ct), (b"transfer-encoding", b"chunked")],
+        chunks=chunks,
+    )
+    assert status == 413
+    assert headers["content-type"].startswith("application/problem+json")
+    assert tracked, "expected multipart parser to create and roll a SpooledTemporaryFile"
+    assert any(f._rolled for f in tracked), "expected SpooledTemporaryFile to roll to disk before 413"
+    assert all(f.closed for f in tracked), "all rolled SpooledTemporaryFiles must be explicitly closed after 413"
 
 
 @pytest.mark.asyncio

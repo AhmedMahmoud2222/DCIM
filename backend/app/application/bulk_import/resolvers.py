@@ -6,11 +6,11 @@ the database and never auto-creates a legacy `RackModel`/`EquipmentModel`/
 `*_model_revision` row — only looks them up, per the plan's explicit "never auto-create"
 requirement for rack/equipment import."""
 
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import ipaddress
 import math
 import re
 import uuid
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession

@@ -10,13 +10,22 @@ from __future__ import annotations
 import re
 
 from fastapi.responses import JSONResponse
+from starlette.formparsers import MultiPartException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.application.bulk_import.limits import MAX_BULK_IMPORT_REQUEST_BODY_BYTES
 
 
-class _RequestBodyTooLarge(Exception):
-    """Internal control-flow signal raised by the bounded receive wrapper."""
+class _RequestBodyTooLarge(MultiPartException):
+    """Internal control-flow signal raised by the bounded receive wrapper.
+
+    Subclasses Starlette's MultiPartException so every supported Starlette version
+    (including 0.38.x permitted by fastapi>=0.115.0) explicitly closes and unlinks
+    any spooled multipart temporary files in MultiPartParser.parse().
+    """
+
+    def __init__(self) -> None:
+        super().__init__("Upload request body too large.")
 
 
 def _problem_response(*, status_code: int, title: str, detail: str, path: str) -> JSONResponse:

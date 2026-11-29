@@ -535,7 +535,6 @@ async def test_postgres_data_error_is_isolated_across_multi_batch_commit_without
     """Real PostgreSQL proof for B-2: a DataError inside one row's savepoint rolls back only
     that row, preserves all sibling rows in batch 1 and all rows in batch 2 (>200 rows),
     and never leaks raw cell data into row.errors or logs."""
-    headers = await auth_headers("Engineer")
     room = await create_room_with_codes(client, auth_headers)
     model = await _create_equipment_model(client, auth_headers)
     secret_marker = "BAD-INET-SECRET-CELL-9911"
