@@ -864,6 +864,10 @@ class ReviewSecurityHardeningTests(unittest.TestCase):
         parsed = review.parse_review(closed_tail)
         self.assertEqual(parsed['verdict'], 'NO_BLOCKING_FINDINGS')
 
+        repeated_closers = '```json\n{' + 'x```' * 20_000
+        with self.assertRaises(review.ReviewError):
+            review.parse_review(repeated_closers)
+
     def test_fence_scanner_matches_multi_block_intervening_and_array_parity(self):
         valid_last = (
             '```json\n{"verdict": "blocking_findings", "findings": []}\n```\n'

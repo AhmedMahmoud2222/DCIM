@@ -226,9 +226,11 @@ def _extract_json_fences(text: str) -> list[str]:
             close = text.find('```', scan)
             if close < 0:
                 return blocks
-            trimmed = text[body_start:close].rstrip()
-            if trimmed.endswith('}'):
-                blocks.append(trimmed)
+            end = close - 1
+            while end >= body_start and text[end].isspace():
+                end -= 1
+            if end >= body_start and text[end] == '}':
+                blocks.append(text[body_start:end + 1])
                 matched_end = close + 3
                 break
             scan = close + 3
@@ -566,7 +568,11 @@ def publish_main(argv: list[str]) -> int:
     sha = env['AUTHORIZED_SHA']
     api = pub.Api(env['GH_PUBLISH_TOKEN'], repo)
     registry = load_json(argv[2])
-    with open(os.path.join(argv[3], 'review-text.txt'), 'rb') as handle:
+    review_dir = os.path.realpath(argv[3])
+    review_path = os.path.realpath(os.path.join(review_dir, 'review-text.txt'))
+    if not review_path.startswith(review_dir + os.sep):
+        raise ReviewError('review output path escaped directory')
+    with open(review_path, 'rb') as handle:
         raw_bytes = handle.read(MAX_REVIEW_TEXT_BYTES + 1)
     if len(raw_bytes) > MAX_REVIEW_TEXT_BYTES:
         raise ReviewError('review output exceeds maximum allowed size')
