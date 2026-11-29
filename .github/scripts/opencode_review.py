@@ -42,9 +42,13 @@ NO_EVIDENCE = 'no verified capability evidence'
 SEVERITIES = ('critical', 'high', 'medium', 'low', 'info')
 BLOCKING = ('critical', 'high')
 MAX_DIFF_BYTES = 1_500_000
+MAX_REVIEW_TEXT_BYTES = 262_144
 MAX_FINDINGS = 50
 SESSION_RE = re.compile(r'^[A-Za-z0-9_-]{6,80}$')
 SHA_RE = re.compile(r'^[0-9a-f]{40}$')
+REPO_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9._-]{1,100}$')
+NUMBER_RE = re.compile(r'^[1-9][0-9]{0,9}$')
+GH_PATH_RE = re.compile(r'^repos/[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9._-]{1,100}/[A-Za-z0-9._/?=&%+-]{1,400}$')
 TRAILER_RE = re.compile(r'^OpenCode-(Model|Session|Run|Mode):\s*(\S.*?)\s*$', re.M)
 MARKER_RE = re.compile(r'\A<!-- opencode-review:(\{.*?\}) -->')
 PATH_RE = re.compile(r'^[A-Za-z0-9._/@+-]{1,300}$')
@@ -196,9 +200,50 @@ def clean(text: object, limit: int) -> str:
     return re.sub(r'(?m)^(\s*)/(?=\w)', '\\1/​', text)           # no slash commands
 
 
+def _extract_json_fences(text: str) -> list[str]:
+    """Extract non-overlapping ```json { ... } ``` blocks in strictly linear O(N) time.
+
+    Replaces re.findall(r'```json\\s*(\\{.*?\\})\\s*```', text, re.S) to eliminate quadratic
+    ReDoS on repeated unclosed ```json fences while preserving object-shaped, non-overlapping,
+    intervening-fence parity.
+    """
+    blocks: list[str] = []
+    n = len(text)
+    cursor = 0
+    while cursor < n:
+        start = text.find('```json', cursor)
+        if start < 0:
+            break
+        body_start = start + 7
+        while body_start < n and text[body_start].isspace():
+            body_start += 1
+        if body_start >= n or text[body_start] != '{':
+            cursor = start + 7
+            continue
+        scan = body_start + 1
+        matched_end = -1
+        while scan < n:
+            close = text.find('```', scan)
+            if close < 0:
+                return blocks
+            trimmed = text[body_start:close].rstrip()
+            if trimmed.endswith('}'):
+                blocks.append(trimmed)
+                matched_end = close + 3
+                break
+            scan = close + 3
+        if matched_end < 0:
+            break
+        cursor = matched_end
+    return blocks
+
+
 def parse_review(text: str) -> dict:
-    blocks = re.findall(r'```json\s*(\{.*?\})\s*```', text or '', re.S)
-    candidate = blocks[-1] if blocks else (text or '').strip()
+    raw_text = text or ''
+    if len(raw_text.encode('utf-8')) > MAX_REVIEW_TEXT_BYTES:
+        raise ReviewError('review output exceeds maximum allowed size')
+    blocks = _extract_json_fences(raw_text)
+    candidate = blocks[-1] if blocks else raw_text.strip()
     try:
         data = json.loads(candidate)
     except ValueError:
@@ -313,8 +358,18 @@ def assert_read_only(manifest: dict, diff_sha256: str) -> None:
 
 # ---------------------------------------------------------------- inputs and GitHub access
 
+def validate_repo_and_number(repo: str, number: str) -> tuple[str, str]:
+    if not isinstance(repo, str) or not REPO_RE.fullmatch(repo):
+        raise ReviewError('GITHUB_REPOSITORY is missing or malformed')
+    if not isinstance(number, str) or not NUMBER_RE.fullmatch(number):
+        raise ReviewError('TARGET_NUMBER is missing or malformed')
+    return repo, number
+
+
 def gh_json(path: str, accept: str | None = None):
-    cmd = ['gh', 'api', *(['-H', f'Accept: {accept}'] if accept else []), path]
+    if not isinstance(path, str) or not GH_PATH_RE.fullmatch(path) or '..' in path.split('/'):
+        raise ReviewError('GitHub API path is invalid')
+    cmd = ['gh', 'api', *(['-H', f'Accept: {accept}'] if accept else []), '--', path]
     out = subprocess.run(cmd, check=True, capture_output=True, text=True).stdout
     return out if accept else json.loads(out)
 
@@ -394,6 +449,7 @@ def diff_paths(diff: str) -> set[str]:
 def prepare_inputs(fetch, repo: str, number: str, head_sha: str, base_sha: str, bot_login: str,
                    out_dir: str) -> dict:
     """Collect review material from the two immutable revisions captured at authorization."""
+    repo, number = validate_repo_and_number(repo, number)
     if not (SHA_RE.match(head_sha) and SHA_RE.match(base_sha)):
         raise ReviewBlocked('trusted base or head SHA is missing')
     compare = f'repos/{repo}/compare/{base_sha}...{head_sha}'
@@ -486,8 +542,9 @@ def main(argv: list[str]) -> int:
         if command == 'publish':
             return publish_main(argv)
         if command == 'status':
-            reviews = gh_json(f"repos/{env['GITHUB_REPOSITORY']}/pulls/{env['TARGET_NUMBER']}/reviews?per_page=100")
-            pr = gh_json(f"repos/{env['GITHUB_REPOSITORY']}/pulls/{env['TARGET_NUMBER']}")
+            repo, number = validate_repo_and_number(env['GITHUB_REPOSITORY'], env['TARGET_NUMBER'])
+            reviews = gh_json(f'repos/{repo}/pulls/{number}/reviews?per_page=100')
+            pr = gh_json(f'repos/{repo}/pulls/{number}')
             print(json.dumps(acceptance_status(reviews, pr['head']['sha'], env['EXPECT_BOT_LOGIN'], pr['base']['sha'])))
             return 0
     except ReviewBlocked as error:
@@ -505,11 +562,15 @@ def main(argv: list[str]) -> int:
 def publish_main(argv: list[str]) -> int:
     import opencode_publish as pub  # noqa: PLC0415  (only the publish job needs it)
     env = os.environ
-    repo, number, sha = env['GITHUB_REPOSITORY'], env['TARGET_NUMBER'], env['AUTHORIZED_SHA']
+    repo, number = validate_repo_and_number(env['GITHUB_REPOSITORY'], env['TARGET_NUMBER'])
+    sha = env['AUTHORIZED_SHA']
     api = pub.Api(env['GH_PUBLISH_TOKEN'], repo)
     registry = load_json(argv[2])
-    with open(os.path.join(argv[3], 'review-text.txt'), encoding='utf-8') as handle:
-        text = handle.read()
+    with open(os.path.join(argv[3], 'review-text.txt'), 'rb') as handle:
+        raw_bytes = handle.read(MAX_REVIEW_TEXT_BYTES + 1)
+    if len(raw_bytes) > MAX_REVIEW_TEXT_BYTES:
+        raise ReviewError('review output exceeds maximum allowed size')
+    text = raw_bytes.decode('utf-8')
     base_sha = env['BASE_SHA']
     pr = api.call('GET', f'pulls/{number}')
     head, pr_base = pr.get('head') or {}, pr.get('base') or {}

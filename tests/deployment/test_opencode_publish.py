@@ -218,7 +218,7 @@ class ManifestValidationTests(unittest.TestCase):
 
     def test_ordinary_code_paths_allowed(self):
         self.check([('backend/app/main.py', 'modify', b'x'), ('frontend/src/a.tsx', 'add', b'y'),
-                    ('.github/scripts/clamd_probe.py', 'modify', b'z'), ('.env.example', 'modify', b'A=1')])
+                    ('backend/scripts/demo_loader.py', 'modify', b'z'), ('.env.example', 'modify', b'A=1')])
 
     def test_unsupported_changes_and_tampered_blobs_rejected(self):
         with self.assertRaises(publish.PublishError):
@@ -765,6 +765,25 @@ class SignatureVerifierTests(unittest.TestCase):
             {'commit': {'verification': {'verified': True, 'reason': 'unknown_key'}}, 'author': {'login': BOT}}, BOT))
         self.assertIn('unexpected author', verify.check_commit(
             {'commit': {'verification': {'verified': True, 'reason': 'valid'}}, 'author': {'login': 'someone'}}, BOT))
+
+
+    def test_protected_paths_include_all_github_scripts_and_claude_deployment_tests(self):
+        for protected in (
+            '.github/scripts/claude_publish.py',
+            '.github/scripts/claude_gate.py',
+            '.github/scripts/claude_file_guard.py',
+            '.github/scripts/compose_smoke.py',
+            '.github/scripts/custom_new_helper.py',
+            'tests/deployment/test_claude_write_boundary.py',
+            'tests/deployment/test_claude_agent.py',
+            'tests/deployment/check_workflows.py',
+            'tests/deployment/check_compose.py',
+        ):
+            self.assertTrue(publish.is_protected_path(protected), protected)
+            with tempfile.TemporaryDirectory() as tmp:
+                doc, root = build_artifact(tmp, [(protected, 'modify', b'evil\n')])
+                with self.assertRaises(publish.PublishError, msg=protected):
+                    publish.validate_manifest(doc, root)
 
 
 if __name__ == '__main__':
