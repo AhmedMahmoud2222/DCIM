@@ -25,7 +25,7 @@ from app.application.access_control import (
 from app.application.audit_service import write_audit_log
 from app.application.bulk_import.service import create_job as create_bulk_import_job
 from app.application.bulk_import.templates import build_rack_template
-from app.application.bulk_import.upload import validate_mode, validate_upload_bytes
+from app.application.bulk_import.upload import read_validated_upload, validate_mode
 from app.application.concurrency import check_version_match, require_if_match
 from app.application.idempotency import (
     ClaimRef,
@@ -282,8 +282,7 @@ async def upload_rack_import_job(
     trusted by extension/declared content-type), size-capped, and dispatched to a Celery
     task rather than parsed inline (202 + a job resource the caller polls)."""
     validate_mode(mode)
-    content = await file.read()
-    file_hash = validate_upload_bytes(content)
+    content, file_hash = await read_validated_upload(file)
 
     storage = get_storage_backend()
     storage_key = f"{file_hash}.xlsx"

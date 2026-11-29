@@ -16,8 +16,11 @@ from app.application.bulk_import.resolvers import (
     RowRejected,
     cell_str,
     optional_int,
+    optional_ip_address,
+    optional_str_bounded,
     require_int,
     require_str,
+    require_str_bounded,
     resolve_equipment_model_revision,
     resolve_managed_asset_by_tag,
     resolve_rack_by_asset_tag,
@@ -35,7 +38,7 @@ from app.domain.physical.models import Equipment
 
 async def commit_row(db: AsyncSession, *, job: BulkImportJob, row: BulkImportRow, mode: str) -> RowCommitResult:
     raw = row.raw_data
-    asset_tag = require_str(raw.get("asset_tag"), "asset_tag")
+    asset_tag = require_str_bounded(raw.get("asset_tag"), "asset_tag", max_length=64)
     manufacturer = require_str(raw.get("manufacturer"), "manufacturer")
     model_name = require_str(raw.get("model_name"), "model_name")
     revision_number = optional_int(raw.get("revision_number"), "revision_number")
@@ -44,16 +47,16 @@ async def commit_row(db: AsyncSession, *, job: BulkImportJob, row: BulkImportRow
     building_code = require_str(raw.get("building_code"), "building_code")
     floor_level = require_int(raw.get("floor_level"), "floor_level")
     room_code = require_str(raw.get("room_code"), "room_code")
-    hostname = cell_str(raw.get("hostname"))
-    ip_address = cell_str(raw.get("ip_address"))
+    hostname = optional_str_bounded(raw.get("hostname"), "hostname", max_length=255)
+    ip_address = optional_ip_address(raw.get("ip_address"), "ip_address")
     # SEC (Codex PR #50 review, finding #6): mac_address is a real template column
     # (templates.py) and a real Equipment column (app/domain/physical/models.py) but was
     # previously never read here at all — silently dropped on both create and update.
-    mac_address = cell_str(raw.get("mac_address"))
-    owner = cell_str(raw.get("owner"))
-    service = cell_str(raw.get("service"))
-    environment = cell_str(raw.get("environment"))
-    notes = cell_str(raw.get("notes"))
+    mac_address = optional_str_bounded(raw.get("mac_address"), "mac_address", max_length=17)
+    owner = optional_str_bounded(raw.get("owner"), "owner", max_length=128)
+    service = optional_str_bounded(raw.get("service"), "service", max_length=128)
+    environment = optional_str_bounded(raw.get("environment"), "environment", max_length=64)
+    notes = optional_str_bounded(raw.get("notes"), "notes", max_length=2000)
     lifecycle_status = cell_str(raw.get("lifecycle_status")) or "planned"
     if lifecycle_status not in LIFECYCLE_STATUSES:
         raise RowRejected("lifecycle_status", f"lifecycle_status must be one of {LIFECYCLE_STATUSES}.")

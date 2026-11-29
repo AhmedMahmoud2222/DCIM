@@ -3,6 +3,10 @@ app/application/svg_sanitizer.py's MAX_SVG_FILE_SIZE_BYTES/MAX_RASTER_FILE_SIZE_
 a single, explicit ceiling checked before any real parsing work is attempted."""
 
 MAX_BULK_IMPORT_FILE_SIZE_BYTES = 10 * 1024 * 1024  # 10 MiB
+# Wire-level multipart request ceiling (matching frontend/nginx.conf's 11m limit) so
+# direct backend uploads are bounded before Starlette's multipart parser spools to disk,
+# while still leaving 1 MiB of headroom for multipart headers/boundaries above a 10 MiB XLSX.
+MAX_BULK_IMPORT_REQUEST_BODY_BYTES = 11 * 1024 * 1024  # 11 MiB
 MAX_BULK_IMPORT_ROWS = 5000
 BULK_IMPORT_COMMIT_BATCH_SIZE = 200
 

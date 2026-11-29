@@ -432,3 +432,191 @@ async def test_two_sessions_stale_fallback_after_a_live_claim_already_won_is_a_c
             )
         ).scalar_one()
         assert audit_count == 1, "only B's audit row must exist -- A's no-op must never write a second one"
+
+
+# ------------------------------------------------------------------------ Wave 1 Package 1 (B-2 & B-4)
+
+
+async def test_preview_validation_rejects_bad_inet_overlength_and_numeric_overflow(client, auth_headers):
+    headers = await auth_headers("Engineer")
+    admin_headers = await auth_headers("Administrator")
+    room = await create_room_with_codes(client, auth_headers)
+    eq_model = await _create_equipment_model(client, auth_headers)
+    rack_model = await _create_rack_model(client, auth_headers)
+
+    eq_rows = [
+        [
+            f"EQ-{uuid.uuid4().hex[:8]}", "host-ok", eq_model["manufacturer"], eq_model["model_name"], "",
+            "floor_standing", room["site_code"], room["building_code"], room["floor_level"], room["room_code"],
+            "", "", "", "", "not-an-ip", "", "", "", "", "", "planned",
+        ],
+        [
+            f"EQ-{uuid.uuid4().hex[:8]}", "host-cidr", eq_model["manufacturer"], eq_model["model_name"], "",
+            "floor_standing", room["site_code"], room["building_code"], room["floor_level"], room["room_code"],
+            "", "", "", "", "10.0.0.1/24", "", "", "", "", "", "planned",
+        ],
+        [
+            "A" * 65, "host-long-tag", eq_model["manufacturer"], eq_model["model_name"], "",
+            "floor_standing", room["site_code"], room["building_code"], room["floor_level"], room["room_code"],
+            "", "", "", "", "10.0.0.5", "", "", "", "", "", "planned",
+        ],
+    ]
+    eq_upload = await client.post(
+        "/api/v1/equipment/import-jobs?mode=create_only",
+        files={"file": ("eq.xlsx", build_workbook(EQUIPMENT_HEADERS, eq_rows), "application/octet-stream")},
+        headers=headers,
+    )
+    assert eq_upload.status_code == 202, eq_upload.text
+    eq_job = eq_upload.json()
+    parse_and_validate_bulk_import_job.run(eq_job["id"])
+    eq_status = (await client.get(f"/api/v1/import-jobs/{eq_job['id']}", headers=headers)).json()
+    assert eq_status["status"] == "validated"
+    assert eq_status["valid_row_count"] == 0
+    assert eq_status["error_row_count"] == 3
+
+    rack_rows = [
+        [
+            f"RK-{uuid.uuid4().hex[:8]}", "N" * 129, rack_model["manufacturer"], rack_model["model_name"], "",
+            room["site_code"], room["building_code"], room["floor_level"], room["room_code"], 0, 0, 0, 12345, "",
+        ],
+        [
+            f"RK-{uuid.uuid4().hex[:8]}", "Numeric Owner OK", rack_model["manufacturer"], rack_model["model_name"], "",
+            room["site_code"], room["building_code"], room["floor_level"], room["room_code"], 0, 0, 0, 12345, 98765,
+        ],
+    ]
+    rack_upload = await client.post(
+        "/api/v1/racks/import-jobs?mode=create_only",
+        files={"file": ("racks.xlsx", build_workbook(RACK_HEADERS, rack_rows), "application/octet-stream")},
+        headers=headers,
+    )
+    assert rack_upload.status_code == 202, rack_upload.text
+    rack_job = rack_upload.json()
+    parse_and_validate_bulk_import_job.run(rack_job["id"])
+    rack_status = (await client.get(f"/api/v1/import-jobs/{rack_job['id']}", headers=headers)).json()
+    assert rack_status["valid_row_count"] == 1
+    assert rack_status["error_row_count"] == 1
+    commit_rack_resp = await client.post(f"/api/v1/import-jobs/{rack_job['id']}/commit", headers=headers)
+    assert commit_rack_resp.status_code == 202
+    commit_bulk_import_job.run(rack_job["id"])
+    rack_final = (await client.get(f"/api/v1/import-jobs/{rack_job['id']}", headers=headers)).json()
+    assert rack_final["status"] == "committed"
+    assert rack_final["committed_row_count"] == 1
+
+    catalog_headers = [
+        "manufacturer_name", "category", "model_name", "model_number", "subtype", "description", "tags",
+        "dimension_unit", "width_value", "height_value", "depth_value", "rack_unit_height", "weight_unit",
+        "weight_value", "mounting_orientation", "supported_placement_types", "airflow_direction",
+        "rated_power_w", "typical_power_w", "max_power_w", "heat_dissipation_btu_hr", "power_redundancy_mode",
+        "revision_number", "clone_from_revision_number",
+    ]
+    cat_rows = [
+        [
+            "Acme", "equipment", f"CAT-{uuid.uuid4().hex[:8]}", "", "", "", "",
+            "mm", "9999999.9999", "", "", 1, "kg", "", "", "", "",
+            "-10", "", "", "", "", "", "",
+        ],
+    ]
+    cat_upload = await client.post(
+        "/api/v1/catalog/import-jobs?mode=create_only",
+        files={"file": ("cat.xlsx", build_workbook(catalog_headers, cat_rows), "application/octet-stream")},
+        headers=admin_headers,
+    )
+    assert cat_upload.status_code == 202, cat_upload.text
+    cat_job = cat_upload.json()
+    parse_and_validate_bulk_import_job.run(cat_job["id"])
+    cat_status = (await client.get(f"/api/v1/import-jobs/{cat_job['id']}", headers=admin_headers)).json()
+    assert cat_status["valid_row_count"] == 0
+    assert cat_status["error_row_count"] == 1
+
+
+async def test_postgres_data_error_is_isolated_across_multi_batch_commit_without_leaking_cell_data(
+    client, auth_headers, db_engine, monkeypatch, caplog,
+):
+    """Real PostgreSQL proof for B-2: a DataError inside one row's savepoint rolls back only
+    that row, preserves all sibling rows in batch 1 and all rows in batch 2 (>200 rows),
+    and never leaks raw cell data into row.errors or logs."""
+    room = await create_room_with_codes(client, auth_headers)
+    model = await _create_equipment_model(client, auth_headers)
+    secret_marker = "BAD-INET-SECRET-CELL-9911"
+
+    def _valid_raw(tag: str) -> dict:
+        return {
+            "asset_tag": tag, "hostname": tag, "manufacturer": model["manufacturer"], "model_name": model["model_name"],
+            "revision_number": "", "placement_type": "floor_standing", "site_code": room["site_code"],
+            "building_code": room["building_code"], "floor_level": room["floor_level"], "room_code": room["room_code"],
+            "rack_asset_tag": "", "u_start": "", "u_end": "", "side": "", "ip_address": "10.10.0.1", "mac_address": "",
+            "owner": "", "service": "", "environment": "", "notes": "", "lifecycle_status": "planned",
+        }
+
+    session_factory = async_sessionmaker(bind=db_engine, expire_on_commit=False, autoflush=False)
+    total_rows = 202
+    bad_row_number = 2
+    tags = [f"EQ-MB-{i:03d}-{uuid.uuid4().hex[:6]}" for i in range(1, total_rows + 1)]
+    async with session_factory() as setup:
+        user_id = await _make_bulk_import_user(setup)
+        job = BulkImportJob(
+            import_type="equipment", mode="create_only", status="committing", uploaded_by_user_id=user_id,
+            original_filename="multibatch.xlsx", file_hash="c" * 64, file_size_bytes=1024,
+            row_count=total_rows, valid_row_count=total_rows,
+        )
+        setup.add(job)
+        await setup.flush()
+        for idx, tag in enumerate(tags, start=1):
+            setup.add(
+                BulkImportRow(
+                    job_id=job.id, row_number=idx, sheet_name="Equipment", status="valid", action="create",
+                    raw_data=_valid_raw(tag), errors=[], warnings=[],
+                )
+            )
+        await setup.commit()
+        job_id = job.id
+
+    # Force a real PostgreSQL DataError (invalid input syntax for type inet) on row 2 inside the savepoint.
+    orig_commit = bulk_import_service._COMMIT_FUNCS["equipment"]
+
+    async def _inject_db_data_error(db, *, job, row, mode):
+        if row.row_number == bad_row_number:
+            await db.execute(text("SELECT CAST(:val AS inet)"), {"val": secret_marker})
+        return await orig_commit(db, job=job, row=row, mode=mode)
+
+    monkeypatch.setitem(bulk_import_service._COMMIT_FUNCS, "equipment", _inject_db_data_error)
+    async with session_factory() as runner:
+        await bulk_import_service.run_commit(runner, job_id)
+
+    async with session_factory() as verify:
+        final_job = await verify.get(BulkImportJob, job_id)
+        assert final_job is not None
+        assert final_job.status == "committed_with_errors"
+        assert final_job.committed_row_count == total_rows - 1
+        assert final_job.failed_row_count == 1
+        rows = (
+            await verify.execute(
+                BulkImportRow.__table__.select().where(BulkImportRow.job_id == job_id).order_by(BulkImportRow.row_number)
+            )
+        ).mappings().all()
+        assert rows[0]["status"] == "committed"
+        assert rows[bad_row_number - 1]["status"] == "failed"
+        assert rows[-1]["status"] == "committed"
+        err_text = str(rows[bad_row_number - 1]["errors"])
+        assert secret_marker not in err_text
+        assert "column type or length constraints" in err_text
+    assert secret_marker not in caplog.text
+
+
+async def test_all_three_bulk_import_endpoints_reject_oversized_uploads_with_413(client, auth_headers):
+    eng_headers = await auth_headers("Engineer")
+    admin_headers = await auth_headers("Administrator")
+    oversized = b"PK\x03\x04" + b"0" * (10 * 1024 * 1024 + 1)
+
+    for url, hdrs in (
+        ("/api/v1/racks/import-jobs?mode=create_only", eng_headers),
+        ("/api/v1/equipment/import-jobs?mode=create_only", eng_headers),
+        ("/api/v1/catalog/import-jobs?mode=create_only", admin_headers),
+    ):
+        resp = await client.post(
+            url,
+            files={"file": ("oversized.xlsx", oversized, "application/octet-stream")},
+            headers=hdrs,
+        )
+        assert resp.status_code == 413, (url, resp.status_code, resp.text)
+        assert resp.headers["content-type"].startswith("application/problem+json")

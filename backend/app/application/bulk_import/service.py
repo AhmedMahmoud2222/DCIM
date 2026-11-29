@@ -11,7 +11,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import or_, select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DataError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.application.bulk_import import validators as validators_pkg
@@ -218,6 +218,8 @@ def _describe_commit_error(exc: Exception) -> dict:
         return {"field": exc.field, "message": exc.message}
     if isinstance(exc, IntegrityError):
         return {"field": None, "message": describe_integrity_error(exc)}
+    if isinstance(exc, DataError):
+        return {"field": None, "message": "Row contains a value that violates database column type or length constraints."}
     if isinstance(exc, PlacementConflict):
         return {"field": None, "message": "Placement conflicts with a concurrent change."}
     if isinstance(exc, (NotFoundError, ConflictError)):
@@ -343,7 +345,7 @@ async def _run_commit_owned(db: AsyncSession, job_id: uuid.UUID, lease_id: uuid.
             try:
                 async with db.begin_nested():
                     result = await commit_row(db, job=job, row=row, mode=job.mode)
-            except (RowRejected, IntegrityError, PlacementConflict, NotFoundError, ConflictError) as exc:
+            except (RowRejected, IntegrityError, DataError, PlacementConflict, NotFoundError, ConflictError) as exc:
                 row.status = "failed"
                 row.errors = [*row.errors, _describe_commit_error(exc)]
                 job.failed_row_count += 1

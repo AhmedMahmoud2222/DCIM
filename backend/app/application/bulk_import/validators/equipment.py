@@ -7,7 +7,10 @@ from app.application.bulk_import.resolvers import (
     RowRejected,
     cell_str,
     optional_int,
+    optional_ip_address,
+    optional_str_bounded,
     require_str,
+    require_str_bounded,
     resolve_equipment_model_revision,
     resolve_managed_asset_by_tag,
     resolve_rack_by_asset_tag,
@@ -29,7 +32,7 @@ async def validate_row(
     warnings: list[dict] = []
 
     try:
-        asset_tag = require_str(raw.get("asset_tag"), "asset_tag")
+        asset_tag = require_str_bounded(raw.get("asset_tag"), "asset_tag", max_length=64)
     except RowRejected as exc:
         return RowValidationResult(status="invalid", action=None, errors=[error(exc.field, exc.message)])
 
@@ -43,6 +46,24 @@ async def validate_row(
             require_str(raw.get(field_name), field_name)
         except RowRejected as exc:
             errors.append(error(exc.field, exc.message))
+
+    for field_name, max_len in (
+        ("hostname", 255),
+        ("mac_address", 17),
+        ("owner", 128),
+        ("service", 128),
+        ("environment", 64),
+        ("notes", 2000),
+    ):
+        try:
+            optional_str_bounded(raw.get(field_name), field_name, max_length=max_len)
+        except RowRejected as exc:
+            errors.append(error(exc.field, exc.message))
+
+    try:
+        optional_ip_address(raw.get("ip_address"), "ip_address")
+    except RowRejected as exc:
+        errors.append(error(exc.field, exc.message))
 
     placement_type = cell_str(raw.get("placement_type"))
     if placement_type is None:

@@ -25,7 +25,7 @@ from app.application.access_control import (
 from app.application.audit_service import write_audit_log
 from app.application.bulk_import.service import create_job as create_bulk_import_job
 from app.application.bulk_import.templates import build_equipment_template
-from app.application.bulk_import.upload import validate_mode, validate_upload_bytes
+from app.application.bulk_import.upload import read_validated_upload, validate_mode
 from app.application.concurrency import lock_versioned_row, require_if_match
 from app.application.equipment_instantiation_service import (
     InstantiationRejected,
@@ -380,8 +380,7 @@ async def upload_equipment_import_job(
     ctx=Depends(require_permission("equipment:import")),
 ) -> BulkImportJobOut:
     validate_mode(mode)
-    content = await file.read()
-    file_hash = validate_upload_bytes(content)
+    content, file_hash = await read_validated_upload(file)
 
     storage = get_storage_backend()
     storage_key = f"{file_hash}.xlsx"
