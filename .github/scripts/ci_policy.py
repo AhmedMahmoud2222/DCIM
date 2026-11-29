@@ -179,6 +179,7 @@ PIN_EXCLUDED = (
     ".github/workflows/acceptance-review.yml",
     ".github/workflows/agent-claude.yml",
     ".github/workflows/agent-collaboration.yml",
+    ".github/workflows/agy.yml",
     ".github/workflows/ci.yml",
     ".github/workflows/claude-code-review.yml",
     ".github/workflows/claude.yml",

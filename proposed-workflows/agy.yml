@@ -1,12 +1,12 @@
 # proposed-workflows/agy.yml
-# DRAFT, NOT ACTIVE, NOT TESTED.
-# Location-neutral status: this file is inert while it lives under proposed-workflows/.
-# It becomes active only after independent reviews on the exact commit SHA and an
-# owner-authored copy to .github/workflows/agy.yml on the default branch (main),
-# because issue_comment workflows always run from the default branch.
+# Location-neutral status: this file is inert while under proposed-workflows/.
+# It is active only when present under .github/workflows/agy.yml on the default
+# branch (main), because issue_comment workflows always run from the default branch.
+# Keep .github/workflows/agy.yml and proposed-workflows/agy.yml identical except
+# on line 1.
 #
 # Purpose: allow authorized humans and explicitly trusted cloud agents (such as
-# chatgpt-codex-connector[bot] and claude[bot]) to invoke Google Antigravity (`agy`)
+# chatgpt-codex-connector[bot], claude[bot], and Copilot) to invoke Google Antigravity (`agy`)
 # on GitHub.com pull requests with zero access to any local workstation.
 #
 # Supported PR conversation commands (must start at byte 0 of the comment body,
@@ -21,17 +21,15 @@
 #   DCIM-Root: <positive integer comment id>
 #   DCIM-Head: <40-char lowercase hex PR head SHA>
 #
-# Owner-only prerequisites (this draft configures none of them):
+# Owner-only prerequisites (configured in GitHub repository settings):
 #   1. Required repository variable `AGY_ALLOWED_ACTOR_IDS`:
 #      Single JSON array of unique positive integer GitHub user IDs, e.g. [285010264].
 #      Unset, empty, malformed, multi-document, or duplicate values fail closed.
 #   2. Optional repository variable `AGY_TRUSTED_BOT_IDENTITIES`:
 #      Single JSON array of 1..8 objects with exact keys:
-#        {"id": <int>, "login": "<name>[bot]", "app_id": <int>, "app_slug": "<slug>"}
-#      Example:
-#        [{"id":199175422,"login":"chatgpt-codex-connector[bot]","app_id":1144995,"app_slug":"chatgpt-codex-connector"},
-#         {"id":209825114,"login":"claude[bot]","app_id":1236702,"app_slug":"claude"}]
-#      Unset or [] disables bot triggers (humans in AGY_ALLOWED_ACTOR_IDS still work).
+#        {"id": <int>, "login": "<login>[bot] or <login>", "app_id": <int>, "app_slug": "<slug>"}
+#      Falls back to `vars.DCIM_TRUSTED_AGENT_IDENTITIES` when unset (supporting
+#      claude[bot], Copilot, and chatgpt-codex-connector[bot]). Set `[]` to disable bots.
 #   3. Cloud model authentication (choose one):
 #      - Default (AGY_AUTH_MODE unset or "gemini"): set secret `GEMINI_API_KEY`.
 #      - GCP OIDC / ADC (AGY_AUTH_MODE == "adc"): add a `google-github-actions/auth`
@@ -105,7 +103,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
           ALLOWED_ACTOR_IDS: ${{ vars.AGY_ALLOWED_ACTOR_IDS }}
-          TRUSTED_BOT_IDENTITIES: ${{ vars.AGY_TRUSTED_BOT_IDENTITIES }}
+          TRUSTED_BOT_IDENTITIES: ${{ vars.AGY_TRUSTED_BOT_IDENTITIES || vars.DCIM_TRUSTED_AGENT_IDENTITIES }}
           AGY_APP_SLUG: ${{ vars.AGY_APP_SLUG }}
           PR_JSON_PATH: ${{ runner.temp }}/pr.json
           COMMENTS_JSON_PATH: ${{ runner.temp }}/comments.json
@@ -212,7 +210,7 @@ jobs:
                       return []
                   login = item['login']
                   slug = item['app_slug']
-                  if not isinstance(login, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9-]{0,38}\[bot\]', login):
+                  if not isinstance(login, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9-]{0,38}(?:\[bot\])?', login):
                       return []
                   if not isinstance(slug, str) or not re.fullmatch(r'[a-z0-9-]+', slug):
                       return []

@@ -29,7 +29,7 @@ variables are configured by this PR.
 
 ## Other drafts
 
-- [agy.yml](agy.yml): inert 3-job `issue_comment` PR review workflow (`gate` -> `review` -> `seal`) for `/agy` and `@agy`, supporting human ID allowlists + bounded trusted bot identities, headless `GEMINI_API_KEY` or GCP ADC auth, read-only sandboxed execution, and deterministic `AGENTS.md` review formatting.
+- [agy.yml](agy.yml): 3-job `issue_comment` PR review workflow (`gate` -> `review` -> `seal`) for `/agy` and `@agy`, kept in lockstep with `.github/workflows/agy.yml` (differing only on line 1), supporting human ID allowlists + bounded trusted bot identities (falling back to `DCIM_TRUSTED_AGENT_IDENTITIES` when `AGY_TRUSTED_BOT_IDENTITIES` is unset), headless `GEMINI_API_KEY` or GCP ADC auth, read-only sandboxed execution, and deterministic `AGENTS.md` review formatting.
 - `claude.yml`: secret-free `prepare` job requires OWNER/MEMBER/COLLABORATOR association and validates a default-empty exact `CLAUDE_ALLOWED_BOTS`; `claude` job needs it.
 - `claude-code-review.yml`: same-repo PR gate and default-empty exact bot allowlist (`CLAUDE_REVIEW_ALLOWED_BOTS`).
 

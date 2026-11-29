@@ -279,11 +279,14 @@ def _scan_all_objects(reader: "PdfReader") -> list[tuple[int, bytes]]:
     payloads: list[tuple[int, bytes]] = []
     seen: set[tuple[int, int]] = set()
     passes = 0
+    unreadable_objstm = False
     while True:
         # Loading an object can make the parser add entries (it repairs as it reads), so the
         # table is read again until a pass finds nothing new, for at most _MAX_WALK_PASSES.
         references = _unseen_references(xref, compressed, seen)
         if not references:
+            if unreadable_objstm:
+                raise _reject("invalid_structure", "The PDF holds an object stream that could not be read.")
             return payloads
         passes += 1
         if passes > _MAX_WALK_PASSES:
@@ -293,7 +296,11 @@ def _scan_all_objects(reader: "PdfReader") -> list[tuple[int, bytes]]:
         containers = {entry[0] for entry in list(compressed.values())}
         for number, generation, offset in references:
             seen.add((number, generation))
-            payload = _inspect_reference(reader, number, generation, offset, generation == 0 and number in containers)
+            payload, ok = _inspect_reference(
+                reader, number, generation, offset, generation == 0 and number in containers
+            )
+            if not ok:
+                unreadable_objstm = True
             if payload is not None:
                 payloads.append(payload)
 
@@ -305,6 +312,8 @@ def _unseen_references(xref: dict, compressed: dict, seen: set[tuple[int, int]])
     for generation, table in list(xref.items()):
         for number, offset in list(table.items()):
             entries[(number, generation)] = offset
+    for container, _ in list(compressed.values()):
+        entries.setdefault((container, 0), None)
     for number in list(compressed):
         entries[(number, 0)] = None
     return [(number, generation, offset) for (number, generation), offset in entries.items() if (number, generation) not in seen]
@@ -312,19 +321,21 @@ def _unseen_references(xref: dict, compressed: dict, seen: set[tuple[int, int]])
 
 def _inspect_reference(
     reader: "PdfReader", number: int, generation: int, offset: object, is_container: bool
-) -> tuple[int, bytes] | None:
-    """Loads and checks one entry. Returns `(offset, raw payload)` when it is a stream the byte
-    scan may skip, else `None`."""
+) -> tuple[tuple[int, bytes] | None, bool]:
+    """Loads and checks one entry. Returns `((offset, raw payload) | None, inspectable)`."""
     from pypdf.generic import IndirectObject, StreamObject
 
     try:
         obj = IndirectObject(number, generation, reader).get_object()
-    except Exception as exc:  # noqa: BLE001  whatever the parser raised, the entry was not inspected
-        if offset is None or is_container:
-            raise _reject("invalid_structure", "The PDF holds an object stream that could not be read.") from exc
-        return None
+    except Exception:  # noqa: BLE001  whatever the parser raised, the entry was not inspected
+        return None, not (offset is None or is_container)
     if is_container and not isinstance(obj, StreamObject):
-        raise _reject("invalid_structure", "The PDF holds an object stream that could not be read.")
+        return None, False
+    inspectable = True
+    if offset is None and not is_container:
+        cached = getattr(reader, "cache_get_indirect_object", None)
+        if obj is None or (cached is not None and cached(0, number) is None):
+            inspectable = False
     payload = None
     if isinstance(obj, StreamObject):
         raw = getattr(obj, "_data", None)
@@ -332,8 +343,10 @@ def _inspect_reference(
             payload = (offset, raw)
         if is_container or _declared_type(obj) == "/ObjStm":
             _scan_decoded_object_stream(obj)
+        if is_container and _declared_type(obj) != "/ObjStm":
+            inspectable = False
     _scan_object(obj)
-    return payload
+    return payload, inspectable
 
 
 def _declared_type(stream: object) -> object:
