@@ -13,7 +13,13 @@ surfacing the same rule here gives the operator an accurate preview before commi
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.application.bulk_import.resolvers import RowRejected, cell_str, optional_float, optional_int
+from app.application.bulk_import.resolvers import (
+    RowRejected,
+    cell_str,
+    optional_decimal_bounded,
+    optional_int,
+    optional_str_bounded,
+)
 from app.application.bulk_import.validators import BatchState, RowValidationResult, error
 from app.domain.catalog.designer_models import (
     AIRFLOW_DIRECTIONS,
@@ -49,8 +55,18 @@ async def validate_row(
 
     if not manufacturer_name:
         errors.append(error("manufacturer_name", "manufacturer_name is required."))
+    elif len(manufacturer_name) > 128:
+        errors.append(error("manufacturer_name", "manufacturer_name exceeds the maximum length of 128 characters."))
     if not model_name:
         errors.append(error("model_name", "model_name is required."))
+    elif len(model_name) > 128:
+        errors.append(error("model_name", "model_name exceeds the maximum length of 128 characters."))
+
+    for field_name, max_len in (("model_number", 128), ("subtype", 64), ("mounting_orientation", 32)):
+        try:
+            optional_str_bounded(raw.get(field_name), field_name, max_length=max_len)
+        except RowRejected as exc:
+            errors.append(error(exc.field, exc.message))
     if not category:
         errors.append(error("category", "category is required."))
     elif category not in CATEGORIES:
@@ -97,14 +113,20 @@ async def validate_row(
                 )
             )
 
-    for field_name in (
-        "width_value", "height_value", "depth_value", "weight_value", "rated_power_w", "typical_power_w",
-        "max_power_w", "heat_dissipation_btu_hr",
-    ):
+    for field_name in ("width_value", "height_value", "depth_value", "weight_value"):
         try:
-            optional_float(raw.get(field_name), field_name)
+            optional_decimal_bounded(raw.get(field_name), field_name, precision=10, scale=3)
         except RowRejected as exc:
             errors.append(error(field_name, str(exc)))
+    for field_name in ("rated_power_w", "typical_power_w", "max_power_w"):
+        try:
+            optional_decimal_bounded(raw.get(field_name), field_name, precision=10, scale=2, non_negative=True)
+        except RowRejected as exc:
+            errors.append(error(field_name, str(exc)))
+    try:
+        optional_decimal_bounded(raw.get("heat_dissipation_btu_hr"), "heat_dissipation_btu_hr", precision=10, scale=2)
+    except RowRejected as exc:
+        errors.append(error("heat_dissipation_btu_hr", str(exc)))
 
     revision_number = None
     try:
