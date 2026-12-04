@@ -63,7 +63,15 @@ class HostileInputTests(unittest.TestCase):
                     agy._read(os.path.join(tmp, '..', '..', 'etc', 'passwd'))
                 with self.assertRaises(SystemExit):
                     agy._write('/etc/agy-test', 'x')
+                out = os.path.join(tmp, 'out.txt')
+                os.environ['GITHUB_OUTPUT'] = out
+                agy._write_outputs(a='1')
+                self.assertEqual(Path(out).read_text(), 'a=1\n')
+                os.environ['GITHUB_OUTPUT'] = '/etc/agy-output'
+                with self.assertRaises(SystemExit):
+                    agy._write_outputs(a='1')
             finally:
+                os.environ.pop('GITHUB_OUTPUT', None)
                 if old is None:
                     del os.environ['RUNNER_TEMP']
                 else:

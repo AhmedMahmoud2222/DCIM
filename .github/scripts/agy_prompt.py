@@ -161,11 +161,14 @@ def _write(path: str, text: str) -> None:
 
 def _write_outputs(**kv: str) -> None:
     lines = ''.join(f'{k}={v}\n' for k, v in kv.items())
-    if os.environ.get('GITHUB_OUTPUT'):
-        with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as fh:
-            fh.write(lines)
-    else:
+    target = os.path.realpath(os.environ.get('GITHUB_OUTPUT') or '')
+    if not os.environ.get('GITHUB_OUTPUT'):
         sys.stdout.write(lines)
+    elif not target.startswith(_temp_root() + os.sep):
+        raise SystemExit('refusing GITHUB_OUTPUT outside the runner temp dir')
+    else:
+        with open(target, 'a', encoding='utf-8') as fh:
+            fh.write(lines)
 
 
 def main(argv: list[str]) -> int:
