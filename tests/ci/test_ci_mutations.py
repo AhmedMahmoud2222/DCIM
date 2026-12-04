@@ -46,19 +46,22 @@ POLICY_MUTANTS = (
     ('"jobs": {job: True for job in WORKERS}', '"jobs": {job: False for job in WORKERS}'),
 )
 
+PIN_EXCLUSION_MUTANTS = (
+    None,  # Remove all exclusions regardless of their order or count.
+    ".github/workflows/acceptance-review.yml",
+    ".github/workflows/agent-claude.yml",
+    ".github/workflows/claude-code-review.yml",
+    ".github/workflows/agent-collaboration.yml",
+    ".github/workflows/claude.yml",
+    ".github/workflows/opencode.yml",
+    ".github/workflows/refresh-branch.yml",
+    ".github/workflows/deploy.yml",
+    ".github/workflows/ci.yml",
+)
+
 PIN_MUTANTS = (
     ('if change.get("status") != "M" or change.get("old_mode")', 'if change.get("old_mode")'),
     ('len(old) > PIN_MAX_BYTES or len(new) > PIN_MAX_BYTES or old == new', 'len(old) > PIN_MAX_BYTES'),
-    ('    ".github/workflows/acceptance-review.yml",\n    ".github/workflows/agent-claude.yml",\n    ".github/workflows/agent-collaboration.yml",\n    ".github/workflows/ci.yml",\n    ".github/workflows/claude-code-review.yml",\n    ".github/workflows/claude.yml",\n    ".github/workflows/deploy.yml",\n    ".github/workflows/opencode.yml",\n    ".github/workflows/refresh-branch.yml",\n', ""),
-    ('    ".github/workflows/acceptance-review.yml",\n', ""),
-    ('    ".github/workflows/agent-claude.yml",\n', ""),
-    ('    ".github/workflows/claude-code-review.yml",\n', ""),
-    ('    ".github/workflows/agent-collaboration.yml",\n', ""),
-    ('    ".github/workflows/claude.yml",\n', ""),
-    ('    ".github/workflows/opencode.yml",\n', ""),
-    ('    ".github/workflows/refresh-branch.yml",\n', ""),
-    ('    ".github/workflows/deploy.yml",\n', ""),
-    ('    ".github/workflows/ci.yml",\n', ""),
     ('_PIN = r"[0-9a-f]{40}"', '_PIN = r"[0-9a-z]{1,40}"'),
     ("if before is None or before != after:", "if before is None:"),
     ("if not changes or len(changes) > 20:", "if len(changes) > 20:"),
@@ -304,6 +307,25 @@ def _mutate_source(path: Path, old: str, new: str) -> str:
     return text.replace(old, new)
 
 
+def _mutate_pin_exclusion(path: Path, workflow: str | None) -> str:
+    text = path.read_text()
+    marker = "PIN_EXCLUDED = (\n"
+    assert text.count(marker) == 1, "expected exactly one PIN_EXCLUDED tuple"
+    before, _, tail = text.partition(marker)
+    body, close, after = tail.partition(")\n")
+    assert close, "PIN_EXCLUDED tuple has no closing delimiter"
+    if workflow is None:
+        assert body.strip(), "PIN_EXCLUDED tuple is already empty"
+        body = ""
+    else:
+        line = f'    "{workflow}",\n'
+        assert body.splitlines(keepends=True).count(line) == 1, (
+            f"expected exactly one exclusion for {workflow} inside PIN_EXCLUDED"
+        )
+        body = "".join(item for item in body.splitlines(keepends=True) if item != line)
+    return before + marker + body + close + after
+
+
 class MutationTests(unittest.TestCase):
     def test_policy_mutants_are_killed(self):
         for old, new in POLICY_MUTANTS:
@@ -318,6 +340,11 @@ class MutationTests(unittest.TestCase):
             with self.subTest(mutant=old), tempfile.TemporaryDirectory() as directory:
                 path = Path(directory) / "ci_policy.py"
                 path.write_text(_mutate_source(SCRIPTS / "ci_policy.py", old, new))
+                self.assertNotEqual(pin_mismatches(load_module("ci_policy", path)), [], "mutant survived")
+        for workflow in PIN_EXCLUSION_MUTANTS:
+            with self.subTest(excluded_workflow=workflow), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "ci_policy.py"
+                path.write_text(_mutate_pin_exclusion(SCRIPTS / "ci_policy.py", workflow))
                 self.assertNotEqual(pin_mismatches(load_module("ci_policy", path)), [], "mutant survived")
 
     def test_router_mutants_are_killed(self):
