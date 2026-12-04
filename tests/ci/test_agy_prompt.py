@@ -52,16 +52,17 @@ class HostileInputTests(unittest.TestCase):
         agy.validate_review(SHA + '\n' + '- ' * 100000 + '\nVerdict: Accepted\n', SHA)
         self.assertLess(time.monotonic() - start, 2)
 
-    def test_cli_paths_must_stay_inside_temp_or_workspace(self):
+    def test_cli_paths_must_stay_inside_the_runner_temp_dir(self):
         with tempfile.TemporaryDirectory() as tmp:
             old = os.environ.get('RUNNER_TEMP')
             os.environ['RUNNER_TEMP'] = tmp
             try:
-                self.assertTrue(agy._safe(os.path.join(tmp, 'a.json')).startswith(os.path.realpath(tmp)))
                 with self.assertRaises(SystemExit):
-                    agy._safe('/etc/passwd')
+                    agy._read('/etc/passwd')
                 with self.assertRaises(SystemExit):
-                    agy._safe(os.path.join(tmp, '..', '..', 'etc', 'passwd'))
+                    agy._read(os.path.join(tmp, '..', '..', 'etc', 'passwd'))
+                with self.assertRaises(SystemExit):
+                    agy._write('/etc/agy-test', 'x')
             finally:
                 if old is None:
                     del os.environ['RUNNER_TEMP']

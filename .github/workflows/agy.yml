@@ -118,7 +118,7 @@ jobs:
             api "issues/${n}" --jq '{number,title,body}' 2>/dev/null || true
           done | jq -s '.' > "$d/issues.json"
       - name: Build review prompt from the trusted template
-        run: python3 .github/scripts/agy_prompt.py build "${RUNNER_TEMP}/ctx" .github/agy/review-template.md "${RUNNER_TEMP}/prompt.txt"
+        run: python3 .github/scripts/agy_prompt.py build "${RUNNER_TEMP}/ctx" "${RUNNER_TEMP}/prompt.txt"
       - name: Install agy
         env:
           AGY_INSTALLER_SHA256: ${{ vars.AGY_INSTALLER_SHA256 }}

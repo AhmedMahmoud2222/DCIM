@@ -134,25 +134,28 @@ def validate_review(text: str, head_sha: str) -> list[str]:
     return problems
 
 
-def _safe(path: str) -> str:
-    """Resolve a CLI path and require it to sit inside the runner temp dir or the workspace."""
-    resolved = os.path.realpath(path)
-    temp_root = os.path.realpath(os.environ.get('RUNNER_TEMP') or tempfile.gettempdir())
-    work_root = os.path.realpath(os.getcwd())
-    if not (resolved.startswith(temp_root + os.sep) or resolved.startswith(work_root + os.sep)):
-        raise SystemExit(f'refusing path outside the runner temp dir and workspace: {path}')
-    return resolved
+TEMPLATE = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'agy', 'review-template.md')
+
+
+def _temp_root() -> str:
+    return os.path.realpath(os.environ.get('RUNNER_TEMP') or tempfile.gettempdir())
 
 
 def _read(path: str) -> str:
-    safe = _safe(path)
-    with open(safe, encoding='utf-8') as fh:
+    """Read a file that must sit inside the runner temp dir."""
+    resolved = os.path.realpath(path)
+    if not resolved.startswith(_temp_root() + os.sep):
+        raise SystemExit(f'refusing path outside the runner temp dir: {path}')
+    with open(resolved, encoding='utf-8') as fh:
         return fh.read()
 
 
 def _write(path: str, text: str) -> None:
-    safe = _safe(path)
-    with open(safe, 'w', encoding='utf-8') as fh:
+    """Write a file that must sit inside the runner temp dir."""
+    resolved = os.path.realpath(path)
+    if not resolved.startswith(_temp_root() + os.sep):
+        raise SystemExit(f'refusing path outside the runner temp dir: {path}')
+    with open(resolved, 'w', encoding='utf-8') as fh:
         fh.write(text)
 
 
@@ -176,13 +179,15 @@ def main(argv: list[str]) -> int:
         _write_outputs(authorized=str(authorized).lower(), pr=str(number), focus=focus)
         return 0
     if argv[1:2] == ['build']:
-        d = _safe(argv[2])
+        d = argv[2]
         load = lambda n: json.loads(_read(os.path.join(d, n)))
-        prompt = build_prompt(_read(argv[3]), env['GITHUB_REPOSITORY'], load('pr.json'),
+        with open(os.path.realpath(TEMPLATE), encoding='utf-8') as fh:
+            template = fh.read()
+        prompt = build_prompt(template, env['GITHUB_REPOSITORY'], load('pr.json'),
                               load('issues.json'), load('threads.json'), load('checks.json'),
                               env.get('FOCUS', ''), os.path.join(d, 'diff.patch'))
         # One argv string is capped near 128 KiB on Linux; stay well under it.
-        _write(argv[4], _cap(prompt, 100000))
+        _write(argv[3], _cap(prompt, 100000))
         return 0
     if argv[1:2] == ['validate']:
         problems = validate_review(_read(argv[2]), argv[3])
@@ -194,7 +199,7 @@ def main(argv: list[str]) -> int:
         extra = int(env.get('TRIGGER_ISSUE') or 0) or None
         sys.stdout.write(' '.join(map(str, linked_issues(pr.get('body'), extra))) + '\n')
         return 0
-    sys.stderr.write('usage: agy_prompt.py gate | build DIR TEMPLATE OUT | issues PR_JSON | validate REVIEW HEAD_SHA\n')
+    sys.stderr.write('usage: agy_prompt.py gate | build DIR OUT | issues PR_JSON | validate REVIEW HEAD_SHA\n')
     return 2
 
 
