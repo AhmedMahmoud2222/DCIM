@@ -107,7 +107,9 @@ jobs:
           api "pulls/${NUMBER}" > "$d/pr.json"
           [[ "$(jq -r .head.sha "$d/pr.json")" == "$SHA" ]] \
             || { echo "::error::PR head moved before the review started"; exit 1; }
-          api "pulls/${NUMBER}" -H "Accept: application/vnd.github.diff" > "$d/diff.patch"
+          # The diff comes from immutable commits (captured base and verified head), not from the moving PR ref.
+          base="$(jq -r .base.sha "$d/pr.json")"
+          api "compare/${base}...${SHA}" -H "Accept: application/vnd.github.diff" > "$d/diff.patch"
           api "pulls/${NUMBER}/comments?per_page=100" > "$d/threads.json"
           api "commits/${SHA}/check-runs?per_page=100" --jq '.check_runs' > "$d/checks.json"
           nums="$(python3 .github/scripts/agy_prompt.py issues "$d/pr.json")"
@@ -142,6 +144,8 @@ jobs:
           AGY_PROMPT_FILE="${RUNNER_TEMP}/prompt.txt" script -qec .github/scripts/agy_run.sh /dev/null > "${RUNNER_TEMP}/raw.txt"
           tr -d '\r' < "${RUNNER_TEMP}/raw.txt" > "${RUNNER_TEMP}/review.md"
           test -s "${RUNNER_TEMP}/review.md" || { echo "::error::agy returned no output"; exit 1; }
+      - name: Validate the review contract before anything is published
+        run: python3 .github/scripts/agy_prompt.py validate "${RUNNER_TEMP}/review.md" "$SHA"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: agy-review
@@ -175,6 +179,6 @@ jobs:
             if [[ "$head" != "$SHA" ]]; then
               echo "> Stale: PR head moved to \`${head}\` after this review. It does not count for the current head."; echo
             fi
-            head -c 60000 review.md
+            cat review.md
           } > comment.md
           gh pr comment "$NUMBER" --repo "$GITHUB_REPOSITORY" --body-file comment.md

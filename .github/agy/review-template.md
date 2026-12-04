@@ -48,6 +48,7 @@ Start with the full head SHA on the first line. Then provide:
 7. Residual risks and operational concerns.
 8. Final verdict.
 
+Keep the whole review under 50,000 characters. A review that is longer, lacks the head SHA, has no single final verdict line, or says Accepted while listing a P1 or P2 finding is rejected and not published.
 Any open P1 or P2 finding rules out `Verdict: Accepted`.
 End with exactly one last line, one of:
 `Verdict: Accepted`

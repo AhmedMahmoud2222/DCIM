@@ -76,6 +76,31 @@ def build_prompt(template: str, repo: str, pr: dict, issues: list[dict], threads
     return ''.join(parts)
 
 
+REVIEW_MAX = 60000
+VERDICT_RE = re.compile(r'^`?Verdict: (Accepted|Not accepted|Changes required)`?$')
+BADGE_RE = re.compile(r'^[\s>*\-\d.\[\(`_#]*P[12]\b(?!\s*(?:findings?)?\s*[:=]?\s*(?:none|0)\b)', re.IGNORECASE)
+
+
+def validate_review(text: str, head_sha: str) -> list[str]:
+    """Return the contract violations of a generated review (AGENTS.md). Empty list means valid."""
+    problems = []
+    if len(text) > REVIEW_MAX:
+        problems.append(f'review is {len(text)} characters; the limit is {REVIEW_MAX}')
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return ['review is empty']
+    if head_sha not in text:
+        problems.append('review does not name the full head SHA')
+    verdicts = [ln for ln in lines if VERDICT_RE.match(ln)]
+    if len(verdicts) != 1:
+        problems.append(f'expected exactly one verdict line, found {len(verdicts)}')
+    if not VERDICT_RE.match(lines[-1]):
+        problems.append('the last line is not a verdict line')
+    elif lines[-1].strip('`') == 'Verdict: Accepted' and any(BADGE_RE.match(ln) for ln in lines[:-1]):
+        problems.append('verdict is Accepted while a P1 or P2 finding is listed')
+    return problems
+
+
 def _write_outputs(**kv: str) -> None:
     path = os.environ.get('GITHUB_OUTPUT')
     lines = ''.join(f'{k}={v}\n' for k, v in kv.items())
@@ -105,12 +130,17 @@ def main(argv: list[str]) -> int:
         # One argv string is capped near 128 KiB on Linux; stay well under it.
         open(argv[4], 'w', encoding='utf-8').write(_cap(prompt, 100000))
         return 0
+    if argv[1:2] == ['validate']:
+        problems = validate_review(open(argv[2], encoding='utf-8').read(), argv[3])
+        for problem in problems:
+            sys.stdout.write(f'::error::review contract: {problem}\n')
+        return 1 if problems else 0
     if argv[1:2] == ['issues']:
         pr = json.load(open(argv[2], encoding='utf-8'))
         extra = int(env.get('TRIGGER_ISSUE') or 0) or None
         sys.stdout.write(' '.join(map(str, linked_issues(pr.get('body'), extra))) + '\n')
         return 0
-    sys.stderr.write('usage: agy_prompt.py gate | build DIR TEMPLATE OUT | issues PR_JSON\n')
+    sys.stderr.write('usage: agy_prompt.py gate | build DIR TEMPLATE OUT | issues PR_JSON | validate REVIEW HEAD_SHA\n')
     return 2
 
 

@@ -29,3 +29,5 @@ If the PR head moves during the run, the comment is marked stale.
 - Jobs hold no GitHub write token except `publish`, which holds no secret.
 - Headless flags for `agy` change between releases. Check `agy --help` if the run step fails.
 - Optional pin: set repository variable `AGY_INSTALLER_SHA256` to the sha256 of `https://antigravity.google/cli/install.sh`. The run then refuses a changed installer. Without it the run warns and continues.
+- The `review` job validates the output before the artifact is uploaded: at most 60,000 characters, full head SHA present, exactly one verdict line and it is the last line, and no `Verdict: Accepted` with a P1 or P2 finding listed. An invalid review fails the job and nothing is posted. The P1/P2 check is a line-start heuristic.
+- The diff is fetched from the captured base and head SHAs (compare API), so it always matches the SHA printed in the comment.
