@@ -10,27 +10,51 @@ import json
 import os
 import re
 import sys
+import tempfile
 
 TRUSTED_ASSOCIATIONS = {'OWNER', 'MEMBER', 'COLLABORATOR'}
 BOT_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9-]{0,38}\[bot\]$')
-COMMAND_RE = re.compile(r'^[ \t]*@agy[ \t]+review(?:[ \t]+(.*))?$', re.IGNORECASE | re.MULTILINE)
 CLOSING_RE = re.compile(r'\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)[ \t:]+#(\d{1,7})\b', re.IGNORECASE)
 FOCUS_MAX = 500
 
 
+def _split_command(line: str) -> str | None:
+    """Return the text after `@agy review` when the line is that command, else None. No regex."""
+    text = line.lstrip(' \t')
+    if text[:4].lower() != '@agy' or text[4:5] not in (' ', '\t'):
+        return None
+    parts = text[4:].split(None, 1)
+    if not parts or parts[0].lower() != 'review':
+        return None
+    return parts[1].strip() if len(parts) > 1 else ''
+
+
+def _pr_reference(token: str) -> int | None:
+    """Accept `#123` or https://github.com/<owner>/<repo>/pull/123."""
+    number = ''
+    if token.startswith('#'):
+        number = token[1:]
+    elif token.startswith('https://github.com/') and '/pull/' in token:
+        number = token.rsplit('/pull/', 1)[1]
+    return int(number) if number.isdigit() and len(number) <= 7 else None
+
+
 def parse_command(body: str, is_pr: bool) -> tuple[bool, int | None, str]:
     """Return (ok, pr_number_from_comment, focus). The command must start a line."""
-    match = COMMAND_RE.search(body or '')
-    if not match:
+    rest = None
+    for line in (body or '').splitlines():
+        rest = _split_command(line)
+        if rest is not None:
+            break
+    if rest is None:
         return False, None, ''
-    rest = (match.group(1) or '').strip()
     pr = None
-    ref = re.match(r'^(?:#|https://github\.com/[\w.-]+/[\w.-]+/pull/)(\d{1,7})\b\s*(.*)$', rest)
-    if ref:
-        pr, rest = int(ref.group(1)), ref.group(2)
+    head, _, tail = rest.partition(' ')
+    if _pr_reference(head.strip()) is not None:
+        pr, rest = _pr_reference(head.strip()), tail.strip()
     if not is_pr and pr is None:
         return False, None, ''  # on an issue the PR number is required
-    focus = re.sub(r'[\x00-\x1f\x7f]', ' ', rest)[:FOCUS_MAX].strip()
+    focus = ''.join(' ' if ord(ch) < 32 or ord(ch) == 127 else ch for ch in rest)[:FOCUS_MAX].strip()
     return True, pr, focus
 
 
@@ -78,7 +102,16 @@ def build_prompt(template: str, repo: str, pr: dict, issues: list[dict], threads
 
 REVIEW_MAX = 60000
 VERDICT_RE = re.compile(r'^`?Verdict: (Accepted|Not accepted|Changes required)`?$')
-BADGE_RE = re.compile(r'^[\s>*\-\d.\[\(`_#]*P[12]\b(?!\s*(?:findings?)?\s*[:=]?\s*(?:none|0)\b)', re.IGNORECASE)
+BADGE_LEAD = ' \t>*-0123456789.[(`_#'
+
+
+def _is_open_p1_p2(line: str) -> bool:
+    """True for a line that starts with a P1 or P2 badge, not for 'P1 findings: none'. No regex."""
+    text = line.lstrip(BADGE_LEAD)
+    if text[:1].upper() != 'P' or text[1:2] not in ('1', '2') or text[2:3].isalnum():
+        return False
+    tail = text[2:].lower().replace('findings', '').replace('finding', '').lstrip(' \t:=')
+    return not (tail.startswith('none') or tail.startswith('0'))
 
 
 def validate_review(text: str, head_sha: str) -> list[str]:
@@ -96,16 +129,37 @@ def validate_review(text: str, head_sha: str) -> list[str]:
         problems.append(f'expected exactly one verdict line, found {len(verdicts)}')
     if not VERDICT_RE.match(lines[-1]):
         problems.append('the last line is not a verdict line')
-    elif lines[-1].strip('`') == 'Verdict: Accepted' and any(BADGE_RE.match(ln) for ln in lines[:-1]):
+    elif lines[-1].strip('`') == 'Verdict: Accepted' and any(_is_open_p1_p2(ln) for ln in lines[:-1]):
         problems.append('verdict is Accepted while a P1 or P2 finding is listed')
     return problems
 
 
+def _safe(path: str) -> str:
+    """Resolve a CLI path and require it to sit inside the runner temp dir or the workspace."""
+    resolved = os.path.realpath(path)
+    temp_root = os.path.realpath(os.environ.get('RUNNER_TEMP') or tempfile.gettempdir())
+    work_root = os.path.realpath(os.getcwd())
+    if not (resolved.startswith(temp_root + os.sep) or resolved.startswith(work_root + os.sep)):
+        raise SystemExit(f'refusing path outside the runner temp dir and workspace: {path}')
+    return resolved
+
+
+def _read(path: str) -> str:
+    safe = _safe(path)
+    with open(safe, encoding='utf-8') as fh:
+        return fh.read()
+
+
+def _write(path: str, text: str) -> None:
+    safe = _safe(path)
+    with open(safe, 'w', encoding='utf-8') as fh:
+        fh.write(text)
+
+
 def _write_outputs(**kv: str) -> None:
-    path = os.environ.get('GITHUB_OUTPUT')
     lines = ''.join(f'{k}={v}\n' for k, v in kv.items())
-    if path:
-        with open(path, 'a', encoding='utf-8') as fh:
+    if os.environ.get('GITHUB_OUTPUT'):
+        with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as fh:
             fh.write(lines)
     else:
         sys.stdout.write(lines)
@@ -122,21 +176,21 @@ def main(argv: list[str]) -> int:
         _write_outputs(authorized=str(authorized).lower(), pr=str(number), focus=focus)
         return 0
     if argv[1:2] == ['build']:
-        d = argv[2]
-        load = lambda n: json.load(open(os.path.join(d, n), encoding='utf-8'))
-        prompt = build_prompt(open(argv[3], encoding='utf-8').read(), env['GITHUB_REPOSITORY'], load('pr.json'),
+        d = _safe(argv[2])
+        load = lambda n: json.loads(_read(os.path.join(d, n)))
+        prompt = build_prompt(_read(argv[3]), env['GITHUB_REPOSITORY'], load('pr.json'),
                               load('issues.json'), load('threads.json'), load('checks.json'),
                               env.get('FOCUS', ''), os.path.join(d, 'diff.patch'))
         # One argv string is capped near 128 KiB on Linux; stay well under it.
-        open(argv[4], 'w', encoding='utf-8').write(_cap(prompt, 100000))
+        _write(argv[4], _cap(prompt, 100000))
         return 0
     if argv[1:2] == ['validate']:
-        problems = validate_review(open(argv[2], encoding='utf-8').read(), argv[3])
+        problems = validate_review(_read(argv[2]), argv[3])
         for problem in problems:
             sys.stdout.write(f'::error::review contract: {problem}\n')
         return 1 if problems else 0
     if argv[1:2] == ['issues']:
-        pr = json.load(open(argv[2], encoding='utf-8'))
+        pr = json.loads(_read(argv[2]))
         extra = int(env.get('TRIGGER_ISSUE') or 0) or None
         sys.stdout.write(' '.join(map(str, linked_issues(pr.get('body'), extra))) + '\n')
         return 0

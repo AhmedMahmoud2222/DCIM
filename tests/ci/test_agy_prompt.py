@@ -43,6 +43,32 @@ class CommandAndAuthorizationTests(unittest.TestCase):
         self.assertEqual(agy.linked_issues('Closes #4, fixes #9 and resolved: #4', 7), [4, 7, 9])
 
 
+class HostileInputTests(unittest.TestCase):
+    def test_long_whitespace_runs_parse_quickly(self):
+        import time
+        start = time.monotonic()
+        agy.parse_command('@agy review' + '\t' * 200000 + 'x', True)
+        agy.parse_command('@agy' + ' ' * 200000, True)
+        agy.validate_review(SHA + '\n' + '- ' * 100000 + '\nVerdict: Accepted\n', SHA)
+        self.assertLess(time.monotonic() - start, 2)
+
+    def test_cli_paths_must_stay_inside_temp_or_workspace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old = os.environ.get('RUNNER_TEMP')
+            os.environ['RUNNER_TEMP'] = tmp
+            try:
+                self.assertTrue(agy._safe(os.path.join(tmp, 'a.json')).startswith(os.path.realpath(tmp)))
+                with self.assertRaises(SystemExit):
+                    agy._safe('/etc/passwd')
+                with self.assertRaises(SystemExit):
+                    agy._safe(os.path.join(tmp, '..', '..', 'etc', 'passwd'))
+            finally:
+                if old is None:
+                    del os.environ['RUNNER_TEMP']
+                else:
+                    os.environ['RUNNER_TEMP'] = old
+
+
 class PromptTests(unittest.TestCase):
     def test_template_placeholders_all_filled(self):
         tpl = (SCRIPT.parents[1] / 'agy/review-template.md').read_text()
