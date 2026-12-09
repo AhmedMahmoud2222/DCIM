@@ -10,8 +10,13 @@ from typing import Any
 
 from .config import CollectorConfig
 
-MIGRATION_VERSION = 1
-MIGRATION_FILE = Path(__file__).with_name("migrations") / "001_initial.sql"
+_MIGRATIONS_DIR = Path(__file__).with_name("migrations")
+# Numbered, append-only migrations. Each file is idempotent and is re-run on every open.
+MIGRATIONS: tuple[tuple[int, Path], ...] = (
+    (1, _MIGRATIONS_DIR / "001_initial.sql"),
+    (2, _MIGRATIONS_DIR / "002_queue_records_occurred_at_index.sql"),
+)
+MIGRATION_VERSION = MIGRATIONS[-1][0]
 
 
 class QueueCorruptionError(RuntimeError):
@@ -72,35 +77,79 @@ class SQLiteQueue:
         self._connection.close()
 
     def enqueue(self, record: QueueRecord) -> bool:
-        payload_json = json.dumps(record.payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-        payload_bytes = len(payload_json.encode("utf-8"))
+        return self.enqueue_many((record,))[0]
+
+    def enqueue_many(self, records: Iterable[QueueRecord]) -> list[bool]:
+        """Enqueue records in one transaction, with the same outcome as calling enqueue() for each in order.
+
+        Returns one flag per record, as enqueue() would. The clock is read once for the batch. If a record
+        raises, the records before it are committed and the error is re-raised, as a loop would.
+        """
+        prepared: list[tuple[QueueRecord, str, int, str | None, Exception | None]] = []
+        failure: Exception | None = None
+        try:
+            for record in records:
+                payload_json = json.dumps(record.payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+                try:
+                    occurred_at, invalid = _as_storage_time(record.occurred_at), None
+                except Exception as error:  # noqa: BLE001 - enqueue() only raises this after its duplicate check
+                    occurred_at, invalid = None, error
+                prepared.append((record, payload_json, len(payload_json.encode("utf-8")), occurred_at, invalid))
+        except Exception as error:  # noqa: BLE001 - re-raised below after committing the valid prefix
+            failure = error
+        if not prepared:
+            if failure is not None:
+                raise failure
+            return []
         now = self._clock()
+        cutoff = _as_storage_time(now - timedelta(seconds=self.config.retention_seconds))
+        created_at = _as_storage_time(now)
+        results: list[bool] = []
         with self._transaction():
             self._expire(now)
-            existing = self._connection.execute(
-                "SELECT 1 FROM queue_records WHERE record_id = ?", (record.record_id,)
+            count, byte_count = self._connection.execute(
+                "SELECT COUNT(*), COALESCE(SUM(payload_bytes), 0) FROM queue_records"
             ).fetchone()
-            if existing:
-                return False
-            if payload_bytes > self.config.max_bytes:
-                self._increment_counter("dropped")
-                return False
-            self._evict_for(payload_bytes)
-            self._connection.execute(
-                """INSERT INTO queue_records
-                   (record_id, occurred_at, payload_json, payload_bytes, attempts, next_attempt_at, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    record.record_id,
-                    _as_storage_time(record.occurred_at),
-                    payload_json,
-                    payload_bytes,
-                    record.attempts,
-                    _as_storage_time(record.occurred_at),
-                    _as_storage_time(now),
-                ),
-            )
-        return True
+            # enqueue() expires before every record, so a record inserted here that is already past retention
+            # is expired when the next record arrives. Only such a record can newly fall behind the fixed cutoff.
+            stale_record_id: str | None = None
+            for record, payload_json, payload_bytes, occurred_at, invalid in prepared:
+                if invalid is not None and (
+                    record.record_id == stale_record_id or not self._contains(record.record_id)
+                ):
+                    # enqueue() would roll this record back entirely, including its expiry pass.
+                    failure = invalid
+                    break
+                if stale_record_id is not None:
+                    removed = self._connection.execute(
+                        "SELECT payload_bytes FROM queue_records WHERE record_id = ?", (stale_record_id,)
+                    ).fetchone()
+                    if removed is not None:
+                        self._connection.execute("DELETE FROM queue_records WHERE record_id = ?", (stale_record_id,))
+                        self._increment_counter("expired")
+                        count, byte_count = count - 1, byte_count - removed[0]
+                    stale_record_id = None
+                if self._contains(record.record_id):
+                    results.append(False)
+                    continue
+                if payload_bytes > self.config.max_bytes:
+                    self._increment_counter("dropped")
+                    results.append(False)
+                    continue
+                count, byte_count = self._evict_for(payload_bytes, count, byte_count)
+                self._connection.execute(
+                    """INSERT INTO queue_records
+                       (record_id, occurred_at, payload_json, payload_bytes, attempts, next_attempt_at, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                    (record.record_id, occurred_at, payload_json, payload_bytes, record.attempts, occurred_at, created_at),
+                )
+                count, byte_count = count + 1, byte_count + payload_bytes
+                if occurred_at < cutoff:
+                    stale_record_id = record.record_id
+                results.append(True)
+        if failure is not None:
+            raise failure
+        return results
 
     def list_due(self, now: datetime, limit: int = 500) -> list[QueueRecord]:
         if limit < 1:
@@ -160,18 +209,20 @@ class SQLiteQueue:
             # sqlite3.executescript() commits an active transaction before it
             # runs. Execute this deliberately simple, versioned migration one
             # statement at a time so schema creation is atomic too.
-            for statement in MIGRATION_FILE.read_text(encoding="utf-8").split(";"):
-                if statement.strip():
-                    self._connection.execute(statement)
+            for _, migration_file in MIGRATIONS:
+                for statement in migration_file.read_text(encoding="utf-8").split(";"):
+                    if statement.strip():
+                        self._connection.execute(statement)
             self._connection.execute(
                 "CREATE TABLE IF NOT EXISTS queue_counters (name TEXT PRIMARY KEY, value INTEGER NOT NULL)"
             )
             for name in ("dropped", "retries", "expired"):
                 self._connection.execute("INSERT OR IGNORE INTO queue_counters(name, value) VALUES (?, 0)", (name,))
-            self._connection.execute(
-                "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)",
-                (MIGRATION_VERSION, _as_storage_time(_utc_now())),
-            )
+            applied_at = _as_storage_time(_utc_now())
+            for version, _ in MIGRATIONS:
+                self._connection.execute(
+                    "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?, ?)", (version, applied_at)
+                )
 
     def _expire(self, now: datetime) -> int:
         cutoff = _as_storage_time(now - timedelta(seconds=self.config.retention_seconds))
@@ -179,20 +230,21 @@ class SQLiteQueue:
         self._increment_counter("expired", cursor.rowcount)
         return cursor.rowcount
 
-    def _evict_for(self, incoming_bytes: int) -> None:
-        while True:
-            count, byte_count = self._connection.execute(
-                "SELECT COUNT(*), COALESCE(SUM(payload_bytes), 0) FROM queue_records"
-            ).fetchone()
-            if count < self.config.max_records and byte_count + incoming_bytes <= self.config.max_bytes:
-                return
+    def _contains(self, record_id: str) -> bool:
+        return self._connection.execute("SELECT 1 FROM queue_records WHERE record_id = ?", (record_id,)).fetchone() is not None
+
+    def _evict_for(self, incoming_bytes: int, count: int, byte_count: int) -> tuple[int, int]:
+        """Drop oldest records until the incoming one fits; returns the updated (count, bytes)."""
+        while count >= self.config.max_records or byte_count + incoming_bytes > self.config.max_bytes:
             oldest = self._connection.execute(
-                "SELECT record_id FROM queue_records ORDER BY occurred_at, record_id LIMIT 1"
+                "SELECT record_id, payload_bytes FROM queue_records ORDER BY occurred_at, record_id LIMIT 1"
             ).fetchone()
             if oldest is None:
-                return
+                break
             self._connection.execute("DELETE FROM queue_records WHERE record_id = ?", (oldest[0],))
             self._increment_counter("dropped")
+            count, byte_count = count - 1, byte_count - oldest[1]
+        return count, byte_count
 
     def _increment_counter(self, name: str, amount: int = 1) -> None:
         if amount:
