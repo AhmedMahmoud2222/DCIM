@@ -131,16 +131,22 @@ class SQLiteQueue:
     def mark_retry(self, record_ids: Iterable[str], *, now: datetime, delay_seconds: float) -> int:
         if delay_seconds < 0:
             raise ValueError("delay_seconds cannot be negative")
-        identifiers = tuple(dict.fromkeys(record_ids))
-        if not identifiers:
+        retry_at = now + timedelta(seconds=delay_seconds)
+        return self.mark_retry_many((identifier, retry_at) for identifier in record_ids)
+
+    def mark_retry_many(self, retries: Iterable[tuple[str, datetime]]) -> int:
+        """Defer each record to its own next attempt time in one transaction (first time wins for a repeated id)."""
+        schedule: dict[str, str] = {}
+        for identifier, retry_at in retries:
+            schedule.setdefault(identifier, _as_storage_time(retry_at))
+        if not schedule:
             return 0
-        retry_at = _as_storage_time(now + timedelta(seconds=delay_seconds))
         with self._transaction():
             cursor = self._connection.executemany(
                 """UPDATE queue_records
                    SET attempts = attempts + 1, next_attempt_at = ?
                    WHERE record_id = ?""",
-                ((retry_at, identifier) for identifier in identifiers),
+                ((retry_at, identifier) for identifier, retry_at in schedule.items()),
             )
             self._increment_counter("retries", cursor.rowcount)
         return cursor.rowcount

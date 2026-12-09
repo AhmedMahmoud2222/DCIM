@@ -30,18 +30,21 @@ MAX_PLAN_INTEGRATIONS = 500
 # at most this many per-OID timeouts instead of one per pinned OID.
 MAX_CONSECUTIVE_TIMEOUTS = 2
 
-# (item, oid) -> exact numeral text; raises on any device or transport fault.
-Reader = Callable[[Mapping[str, Any], SNMPTarget, str], str]
+# oid -> exact numeral text; raises on any device or transport fault. Valid for one device poll only.
+PollReader = Callable[[str], str]
+# (item, target) -> a reader for one device poll. It is built at most once per poll, before the first pinned OID, so
+# every OID of that poll shares one SNMP session (one v3 engine discovery and key derivation). Nothing outlives the poll.
+ReaderFactory = Callable[[Mapping[str, Any], SNMPTarget], PollReader]
 
 
 class ScheduledTelemetry:
     def __init__(
-        self, load_plan: Callable[[], list[dict[str, Any]]], load_contracts: Callable[[], ContractBook], reader: Reader, *,
+        self, load_plan: Callable[[], list[dict[str, Any]]], load_contracts: Callable[[], ContractBook], reader_factory: ReaderFactory, *,
         clock: Callable[[], float] = time.monotonic, wall_clock: Callable[[], datetime] | None = None,
     ) -> None:
         self._load_plan = load_plan
         self._load_contracts = load_contracts
-        self._reader = reader
+        self._reader_factory = reader_factory
         self._clock = clock
         self._wall_clock = wall_clock or (lambda: datetime.now(UTC))
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="telemetry")
@@ -112,13 +115,16 @@ class ScheduledTelemetry:
         target = SNMPTarget(str(item["target_host"]), int(item.get("target_port") or 161))
         records: list[QueueRecord] = []
         timeouts = 0
+        reader: PollReader | None = None
         for (pinned_integration, oid), _pin in sorted(book.pins.items()):
             if pinned_integration != str(uuid.UUID(integration_id)):
                 continue
             if timeouts >= MAX_CONSECUTIVE_TIMEOUTS:
                 break
             try:
-                numeral = self._reader(item, target, oid)
+                if reader is None:
+                    reader = self._reader_factory(item, target)
+                numeral = reader(oid)
                 timeouts = 0
                 payload = telemetry_record_payload(
                     book, integration_id=integration_id, source_identifier=oid, external_identifier=oid, value=numeral,
