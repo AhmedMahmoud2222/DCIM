@@ -23,6 +23,8 @@ as before. Nothing here logs or puts a secret in an exception message.
 from __future__ import annotations
 
 import re
+from collections.abc import Callable, Mapping
+from typing import Any
 
 from .credentials import LocalCredentialStore
 from .snmp import (
@@ -120,3 +122,21 @@ def collect_raw_numeral(session: SNMPv3Session | SNMPv2cSession, oid: str) -> st
     except (UnicodeDecodeError, ValueError) as error:
         raise SNMPMalformedValueError("SNMP response value is not numeric") from error
     raise SNMPMalformedValueError("SNMP response value is not numeric")
+
+
+def metric_reader_factory(
+    store: LocalCredentialStore, policy: SNMPTargetPolicy, *, timeout_seconds: float = 2.0, retries: int = 0,
+) -> Callable[[Mapping[str, Any], SNMPTarget], Callable[[str], str]]:
+    """Build `ScheduledTelemetry`'s per-poll reader: one session per device poll, shared by that poll's OIDs.
+
+    The session (and any SNMPv3 engine state it learns) is dropped with the reader when the poll ends, so credential
+    rotation and engine reboots are picked up on the next poll exactly as with a session per OID.
+    """
+
+    def open_poll(item: Mapping[str, Any], target: SNMPTarget) -> Callable[[str], str]:
+        session = metric_session_for(
+            store, str(item["integration_id"]), target, policy=policy, timeout_seconds=timeout_seconds, retries=retries,
+        )
+        return lambda oid: collect_raw_numeral(session, oid)
+
+    return open_poll
