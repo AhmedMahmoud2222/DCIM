@@ -54,10 +54,10 @@ async def test_batch_accepts_unresolved_rule_and_other_rule_evaluates_once(db_se
     db_session.add(explicit)
     await db_session.commit()
 
-    async def assigned(_db, _integration):
-        return SimpleNamespace(collector_id=collector.id)
+    async def assigned(_db, integration_ids):
+        return {integration_id: SimpleNamespace(collector_id=collector.id) for integration_id in integration_ids}
 
-    monkeypatch.setattr("app.application.collector_service.current_assignment", assigned)
+    monkeypatch.setattr("app.application.collector_service.current_assignments_bulk", assigned)
     body = TelemetryBatchIn(records=[dict(integration_id=integration.id, source_identifier="power",
                                           external_identifier="device", dedup_key=f"sample-{index}",
                                           occurred_at=datetime.now(UTC), value=2000) for index in range(3)])

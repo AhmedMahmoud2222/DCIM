@@ -38,15 +38,18 @@ async def test_batch_prelocks_before_any_savepoint_and_preserves_response_order(
             return result([low, high])
         return result([])
 
-    async def assigned(_db, integration_id):
-        return SimpleNamespace(collector_id=collector.id if integration_id != foreign else uuid.uuid4())
+    async def assigned(_db, integration_ids):
+        return {
+            integration_id: SimpleNamespace(collector_id=collector.id if integration_id != foreign else uuid.uuid4())
+            for integration_id in integration_ids
+        }
 
     async def ingest(_db, **kwargs):
         assert any("FOR UPDATE" in str(stmt) for stmt in calls), "No request-wide lock precedes record savepoints"
         assert db.info[alarm_service.BATCH_ALARM_RULE_IDS] == (low, high)
         return SimpleNamespace(duplicate=False, reading_id=uuid.uuid4())
 
-    monkeypatch.setattr("app.application.collector_service.current_assignment", assigned)
+    monkeypatch.setattr("app.application.collector_service.current_assignments_bulk", assigned)
     monkeypatch.setattr("app.api.v1.telemetry.ingest_reading", ingest)
     db.execute.side_effect = execute
     body = TelemetryBatchIn(records=[dict(integration_id=integration, dedup_key=str(index), external_identifier="device",
