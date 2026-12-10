@@ -98,10 +98,10 @@ async def test_batch_incompatible_legacy_units_reject_only_bad_record_and_roll_b
     await db_session.refresh(bad)
     assert good.registry_version is None and bad.registry_version is None
 
-    async def assigned(_db, _integration_id):
-        return SimpleNamespace(collector_id=collector.id)
+    async def assigned(_db, integration_ids):
+        return {integration_id: SimpleNamespace(collector_id=collector.id) for integration_id in integration_ids}
 
-    monkeypatch.setattr("app.application.collector_service.current_assignment", assigned)
+    monkeypatch.setattr("app.application.collector_service.current_assignments_bulk", assigned)
     body = TelemetryBatchIn(records=[
         {"integration_id": integration.id, "source_identifier": source, "external_identifier": source,
          "dedup_key": source, "occurred_at": datetime.now(UTC), "value": 95}

@@ -165,3 +165,34 @@ def test_isolation_work_per_cycle_is_bounded_and_the_remainder_is_deferred(tmp_p
 
     assert len(client.flushes) <= MAX_ISOLATION_REQUESTS
     assert queue.metrics().count > 0  # unprocessed records wait for the next cycle instead of hammering Central
+
+
+def test_deferring_a_jittered_batch_is_one_transaction_with_each_record_keeping_its_own_delay(tmp_path):
+    import random
+
+    from edge_collector.client import RetryableTransportError
+
+    now = datetime(2026, 9, 18, 1, tzinfo=UTC)
+    queue = SQLiteQueue(CollectorConfig(tmp_path / "queue.sqlite"), clock=lambda: TEST_NOW)
+    ids = [f"r{index:03d}" for index in range(500)]
+    for identifier in ids:
+        queue.enqueue(make_record(identifier))
+    policy = RetryPolicy(base_delay_seconds=10, max_delay_seconds=30, jitter_ratio=0.5)
+    runtime = EdgeRuntime(
+        queue, FakeClient(flush_error=RetryableTransportError("timeout")), retry_policy=policy, clock=lambda: now,
+        random_value=random.Random(7).random,
+    )
+    statements: list[str] = []
+    queue._connection.set_trace_callback(statements.append)
+
+    runtime.run_once()
+
+    queue._connection.set_trace_callback(None)
+    commits = [statement for statement in statements if statement == "COMMIT"]
+    assert len(commits) == 2  # list_due, then every retry in a single transaction (was one per jittered delay)
+    jitter = random.Random(7).random  # same draw order as the runtime: one value per record, in batch order
+    expected = {identifier: (now + timedelta(seconds=policy.delay_for(0, random_value=jitter()))).isoformat() for identifier in ids}
+    stored = dict(queue._connection.execute("SELECT record_id, next_attempt_at FROM queue_records").fetchall())
+    assert stored == expected
+    assert len(set(stored.values())) > 400  # the jitter really spread the batch across distinct delays
+    assert queue.metrics().retries == 500

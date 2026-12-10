@@ -48,6 +48,7 @@ Concurrency, by construction, not by retry loops:
   now-existing row.
 """
 
+import asyncio
 import hashlib
 import io
 import uuid
@@ -575,6 +576,21 @@ def thumbnail_storage_key(storage_key: str) -> str:
     return f"{storage_key}.thumb.jpg"
 
 
+def _decode_and_thumbnail(content: bytes) -> tuple[int, int, bytes]:
+    """Pure, synchronous Pillow work for upload_catalog_graphic: verify the image, read its
+    dimensions and render the JPEG thumbnail. Raises UnidentifiedImageError/OSError for
+    unparseable input."""
+    with Image.open(io.BytesIO(content)) as probe:
+        probe.verify()
+    with Image.open(io.BytesIO(content)) as img:
+        width_px, height_px = img.size
+        thumbnail = img.convert("RGB")
+        thumbnail.thumbnail((_THUMBNAIL_MAX_DIMENSION_PX, _THUMBNAIL_MAX_DIMENSION_PX))
+        thumbnail_buffer = io.BytesIO()
+        thumbnail.save(thumbnail_buffer, format="JPEG", quality=80)
+        return width_px, height_px, thumbnail_buffer.getvalue()
+
+
 async def upload_catalog_graphic(
     db: AsyncSession,
     *,
@@ -615,24 +631,19 @@ async def upload_catalog_graphic(
     if mime_type is None:
         raise GraphicRejected("file content is not recognized as PNG or JPEG (checked by content, not filename)")
 
+    # Pillow decode/thumbnail and the storage writes are CPU-bound or blocking file I/O;
+    # run them in a worker thread so they do not stall the event loop. Only bytes cross
+    # the thread boundary.
     try:
-        with Image.open(io.BytesIO(content)) as probe:
-            probe.verify()
-        with Image.open(io.BytesIO(content)) as img:
-            width_px, height_px = img.size
-            thumbnail = img.convert("RGB")
-            thumbnail.thumbnail((_THUMBNAIL_MAX_DIMENSION_PX, _THUMBNAIL_MAX_DIMENSION_PX))
-            thumbnail_buffer = io.BytesIO()
-            thumbnail.save(thumbnail_buffer, format="JPEG", quality=80)
-            thumbnail_bytes = thumbnail_buffer.getvalue()
+        width_px, height_px, thumbnail_bytes = await asyncio.to_thread(_decode_and_thumbnail, content)
     except (UnidentifiedImageError, OSError) as exc:
         raise GraphicRejected(f"unparseable image: {exc}") from exc
 
     file_hash = hashlib.sha256(content).hexdigest()
     extension = "png" if mime_type == "image/png" else "jpg"
     storage_key = f"{file_hash}.{extension}"
-    storage.save(storage_key, content)
-    storage.save(thumbnail_storage_key(storage_key), thumbnail_bytes)
+    await asyncio.to_thread(storage.save, storage_key, content)
+    await asyncio.to_thread(storage.save, thumbnail_storage_key(storage_key), thumbnail_bytes)
 
     existing = (
         await db.execute(

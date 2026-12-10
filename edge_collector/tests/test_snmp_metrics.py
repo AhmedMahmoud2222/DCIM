@@ -42,6 +42,7 @@ from edge_collector.snmp_metrics import (
     SNMPLegacyV2cNotEnabledError,
     collect_metric,
     metric_from_varbind,
+    metric_reader_factory,
     metric_session_for,
 )
 from edge_collector.snmp_usm import localize_key, password_to_key
@@ -309,3 +310,45 @@ def test_metric_from_varbind_rejects_what_the_collector_rejects(varbind, error):
 )
 def test_metric_from_varbind_uses_the_collector_numeric_rules(tag, raw, expected):
     assert metric_from_varbind(SYS_UPTIME, Varbind(SYS_UPTIME, tag, raw)).value == pytest.approx(expected)
+
+
+POLL_OIDS = {"1.3.6.1.2.1.1.3.0": "66051", "1.3.6.1.2.1.2.1.0": "24", "1.3.6.1.4.1.9999.1.1.0": "7"}
+
+
+def loopback_policy(port: int) -> SNMPTargetPolicy:
+    return SNMPTargetPolicy(
+        allowed_networks=(ipaddress.ip_network("127.0.0.0/8"),), allowed_ports=frozenset({port}), allow_loopback=True
+    )
+
+
+def test_v3_reader_factory_builds_one_session_per_poll_so_engine_discovery_runs_once_per_poll():
+    with agent() as server:
+        server.mib["1.3.6.1.4.1.9999.1.1.0"] = _tlv(0x42, b"\x07")  # Gauge32
+        store = LocalCredentialStore({INTEGRATION: v3_entry()})
+        built = []
+        session_for = store.session_for
+        store.session_for = lambda *a, **k: built.append(session_for(*a, **k)) or built[-1]
+        open_poll = metric_reader_factory(store, loopback_policy(server.port), timeout_seconds=1.0)
+        item, target = {"integration_id": INTEGRATION}, SNMPTarget("127.0.0.1", server.port)
+        for polls in (1, 2):
+            read = open_poll(item, target)
+            assert {oid: read(oid) for oid in POLL_OIDS} == POLL_OIDS
+            assert len(built) == polls and isinstance(built[-1], SNMPv3Session)
+            assert server.requests == polls * (1 + len(POLL_OIDS))  # one discovery per poll, then one GET per OID
+        assert built[0] is not built[1]  # nothing (engine, keys, credentials) is carried across polls
+
+
+def test_legacy_v2c_reader_factory_reuses_one_session_for_the_poll():
+    with V2cAgent(community=COMMUNITY.encode()) as server:
+        server.rows["1.3.6.1.2.1.2.1.0"] = _tlv(0x02, b"\x18")
+        store = LocalCredentialStore({INTEGRATION: {"community": COMMUNITY, "allow_legacy_v2c": True}})
+        built = []
+        session_for = store.session_for
+        store.session_for = lambda *a, **k: built.append(session_for(*a, **k)) or built[-1]
+        read = metric_reader_factory(store, loopback_policy(server.port), timeout_seconds=1.0)(
+            {"integration_id": INTEGRATION}, SNMPTarget("127.0.0.1", server.port)
+        )
+        assert read("1.3.6.1.2.1.2.1.0") == "24"
+        assert read("1.3.6.1.2.1.2.1.0") == "24"
+        assert len(built) == 1 and isinstance(built[0], SNMPv2cSession)
+        assert server.requests == 2

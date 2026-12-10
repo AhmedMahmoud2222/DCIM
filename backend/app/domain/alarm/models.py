@@ -53,6 +53,9 @@ class Alarm(Base, UUIDPkMixin):
         CheckConstraint(f"status IN {ALARM_STATUSES!r}", name="status_allowed"),
         CheckConstraint(f"severity IN {ALARM_SEVERITIES!r}", name="severity_allowed"),
         Index("ix_alarm_integration_status_opened", "integration_id", "status", "opened_at"),
+        # 0062: list/history order by opened_at DESC(, id DESC), usually without integration_id (backward B-tree scan).
+        Index("ix_alarm_opened_at_id", "opened_at", "id"),
+        Index("ix_alarm_status_opened_at_id", "status", "opened_at", "id"),
         # PostgreSQL partial unique index: one open lifecycle per rule/subject.
         Index("uq_alarm_open_rule_subject", "rule_id", "subject_key", unique=True,
               postgresql_where="status IN ('ACTIVE', 'ACKNOWLEDGED')"),
