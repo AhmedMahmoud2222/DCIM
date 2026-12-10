@@ -1,5 +1,5 @@
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 
 import { useHasPermission } from "@/features/auth/useAuthorization";
@@ -54,11 +54,14 @@ function PerformanceViewer() {
     queryKey: ["performance-live",asset,site], enabled: !!asset, refetchInterval: 5_000,
     queryFn: () => apiFetch<TelemetryReading[]>(`/telemetry/latest?${new URLSearchParams({ managed_asset_id: asset, ...(site ? {site_id:site} : {}), per_series:"true", limit:"100" })}`),
   });
-  const recent = new Map<string, TelemetryReading>();
-  for (const r of live.data ?? []) {
-    const key = identity(r);
-    if (!recent.has(key)) recent.set(key,r);
-  }
+  const recent = useMemo(() => {
+    const byIdentity = new Map<string, TelemetryReading>();
+    for (const r of live.data ?? []) {
+      const key = identity(r);
+      if (!byIdentity.has(key)) byIdentity.set(key,r);
+    }
+    return byIdentity;
+  }, [live.data]);
   const liveMetrics = Array.from(new Set(Array.from(recent.values(), r => r.metric)));
   const currentMetric = metric || liveMetrics[0] || "";
   const start = preset === "custom" ? Date.parse(customStart + ":00Z") : Date.parse(window.start);
@@ -71,7 +74,7 @@ function PerformanceViewer() {
     enabled: Boolean(asset && currentMetric && valid),
     queryFn: () => getPerformance(asset,site,currentMetric,from,to),
   });
-  const matching = (history.data?.series ?? []).filter(s => !selectedSeries || identity(s) === selectedSeries);
+  const matching = useMemo(() => (history.data?.series ?? []).filter(s => !selectedSeries || identity(s) === selectedSeries), [history.data, selectedSeries]);
   const [exportError,setExportError] = useState("");
   const [exporting,setExporting] = useState(false);
   async function exportChart() {

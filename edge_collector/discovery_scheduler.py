@@ -63,8 +63,7 @@ class ScheduledDiscovery:
                 if self._kind == "plan":
                     self._accept_plan(result, now)
                 elif now < self._expires_at:
-                    for record in result:
-                        queue.enqueue(record)
+                    queue.enqueue_many(result)
                 self.failed = False
             except Exception:  # noqa: BLE001 - never retain or log exception messages/credentials
                 self.failed = True
