@@ -2,6 +2,9 @@ name: Antigravity isolated pilot (Windows)
 'on':
   issue_comment:
     types: [created]
+  push:
+    branches: ['ops/agy-isolated-workflow']
+    paths: ['.github/workflows/agy-isolated-pilot.yml']
 
 permissions: {}
 concurrency:
@@ -11,7 +14,11 @@ concurrency:
 jobs:
   review:
     if: >-
-      github.event_name == 'issue_comment' &&
+      github.repository == 'AhmedMahmoud2222/DCIM' &&
+      github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner &&
+      ((github.event_name == 'push' && github.ref == 'refs/heads/ops/agy-isolated-workflow') ||
+      (github.event_name == 'issue_comment' &&
       github.event.issue.number == 394 &&
       github.event.issue.pull_request &&
       vars.DCIM_AGY_PILOT_ENABLED == 'true' &&
@@ -19,8 +26,7 @@ jobs:
       github.repository == 'AhmedMahmoud2222/DCIM' &&
       github.event.comment.user.type == 'User' &&
       github.event.comment.author_association == 'OWNER' &&
-      github.event.comment.user.login == github.repository_owner &&
-      github.triggering_actor == github.repository_owner
+      github.event.comment.user.login == github.repository_owner))
     runs-on: windows-latest
     timeout-minutes: 5
     permissions:
@@ -86,7 +92,11 @@ jobs:
           $diag = Join-Path $env:RUNNER_TEMP 'agy-private-stderr.log'
           $env:CI = 'true'
           $raw = & $binary -p $prompt --model gemini-3.8-flash-medium --output-format json 2> $diag
-          if ($LASTEXITCODE -ne 0) { throw 'AGY CLI returned a failure; raw output withheld.' }
+          if ($LASTEXITCODE -ne 0) {
+            $failure = ($raw -join "`n") + "`n" + (Get-Content -Raw -LiteralPath $diag -ErrorAction SilentlyContinue)
+            if ($failure -match 'RESOURCE_EXHAUSTED|rate.limit|quota|\b429\b') { throw 'AGY failed: provider rate limit or quota. Raw output withheld.' }
+            throw 'AGY CLI returned a failure; raw output withheld.'
+          }
           try { $result = ($raw -join "`n") | ConvertFrom-Json -ErrorAction Stop }
           catch { throw 'AGY returned malformed JSON; raw output withheld.' }
           if ($result.status -cne 'SUCCESS' -or $result.response -isnot [string]) { throw 'AGY did not report a successful review.' }
