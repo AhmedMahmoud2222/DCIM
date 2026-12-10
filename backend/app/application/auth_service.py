@@ -1,6 +1,7 @@
 """Login, refresh, logout per §31 Security Hardening: 15-minute access token, 7-day
 rotating refresh token, refresh tokens tracked server-side by jti for revocation."""
 
+import asyncio
 import uuid
 from datetime import UTC, datetime
 
@@ -34,10 +35,12 @@ _DUMMY_PASSWORD_HASH = hash_password("dcim-dummy-password-for-timing-parity")
 async def authenticate(db: AsyncSession, *, email: str, password: str) -> User:
     stmt = select(User).where(User.email == email.lower(), User.is_active.is_(True))
     user = (await db.execute(stmt)).scalar_one_or_none()
+    # Argon2 is CPU-bound (~50-100 ms); run it in a worker thread so it does not stall
+    # the event loop. Only plain strings cross the thread boundary.
     if user is None:
-        verify_password(password, _DUMMY_PASSWORD_HASH)
+        await asyncio.to_thread(verify_password, password, _DUMMY_PASSWORD_HASH)
         raise InvalidCredentialsError()
-    if not verify_password(password, user.password_hash):
+    if not await asyncio.to_thread(verify_password, password, user.password_hash):
         raise InvalidCredentialsError()
     return user
 

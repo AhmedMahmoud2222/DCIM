@@ -1,9 +1,8 @@
 from __future__ import annotations
 
 import random
-from collections import defaultdict
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Protocol
 
 from .client import AckResult, PermanentPayloadError, RetryableTransportError
@@ -118,12 +117,11 @@ class EdgeRuntime:
                 self._defer([by_id[record_id] for record_id in acknowledgement.unacknowledged_ids], now)
 
     def _defer(self, records: list[QueueRecord], now: datetime) -> None:
-        delayed_ids: dict[float, list[str]] = defaultdict(list)
-        for record in records:
-            delay = self.retry_policy.delay_for(record.attempts, random_value=self._random_value())
-            delayed_ids[delay].append(record.record_id)
-        for delay, record_ids in delayed_ids.items():
-            self.queue.mark_retry(record_ids, now=now, delay_seconds=delay)
+        retries = [
+            (record.record_id, now + timedelta(seconds=self.retry_policy.delay_for(record.attempts, random_value=self._random_value())))
+            for record in records
+        ]
+        self.queue.mark_retry_many(retries)
 
     def _heartbeat_if_due(self, now: datetime) -> None:
         if self._last_heartbeat_at is not None and (now - self._last_heartbeat_at).total_seconds() < self.heartbeat_interval_seconds:

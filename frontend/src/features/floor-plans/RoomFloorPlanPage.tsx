@@ -26,6 +26,7 @@ import { CalibrationPanel } from "@/features/floor-plans/CalibrationPanel";
 import { CoolingEnvironmentPanel } from "@/features/cooling/CoolingEnvironmentPanel";
 import { CandidateReview } from "@/features/floor-plans/CandidateReview";
 import { ImportReviewCanvas, type PickMode } from "@/features/floor-plans/ImportReviewCanvas";
+import { importJobsRefetchInterval } from "@/features/floor-plans/importJobPolling";
 import { OVERLAY_KINDS } from "@/features/floor-plans/overlayStyle";
 import { RoomSpatialCanvas } from "@/features/floor-plans/RoomSpatialCanvas";
 import { useGridSettings } from "@/features/floor-plans/gridSettings";
@@ -89,7 +90,8 @@ export function RoomFloorPlanPage() {
     queryKey: ["import-jobs", selectedFloorPlanId],
     queryFn: () => listImportJobs(selectedFloorPlanId!),
     enabled: !!selectedFloorPlanId,
-    refetchInterval: 3000, // import runs in a background worker: poll until parsed/failed
+    // import runs in a background worker: poll until no job is queued/parsing and the selected job is listed
+    refetchInterval: (query) => importJobsRefetchInterval(query.state.data?.items, selectedJobId),
   });
   useEffect(() => {
     // Pick the newest job only when nothing is selected. A job we just uploaded is selected before the polled list
