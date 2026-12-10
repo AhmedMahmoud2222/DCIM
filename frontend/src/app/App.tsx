@@ -8,6 +8,7 @@ import { LoginPage } from "@/features/auth/LoginPage";
 import { AuthBootstrap } from "@/features/auth/AuthBootstrap";
 
 import { queryClient } from "./queryClient";
+import { RouteErrorBoundary } from "./RouteErrorBoundary";
 
 const CatalogHomePage = lazy(() => import("@/features/catalog-designer/CatalogHomePage").then((m) => ({ default: m.CatalogHomePage })));
 const ManufacturerDetailPage = lazy(() => import("@/features/catalog-designer/ManufacturerDetailPage").then((m) => ({ default: m.ManufacturerDetailPage })));
@@ -52,9 +53,11 @@ function RouteFallback() {
 
 function LazyRoutes() {
   return (
-    <Suspense fallback={<RouteFallback />}>
-      <Outlet />
-    </Suspense>
+    <RouteErrorBoundary>
+      <Suspense fallback={<RouteFallback />}>
+        <Outlet />
+      </Suspense>
+    </RouteErrorBoundary>
   );
 }
 
