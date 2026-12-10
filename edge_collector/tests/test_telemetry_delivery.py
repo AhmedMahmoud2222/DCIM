@@ -35,6 +35,11 @@ def plan_item():
     return {"integration_id": INTEGRATION, "target_host": "192.0.2.1", "target_port": 161, "poll_interval_seconds": 60}
 
 
+def per_poll(reader):
+    """Adapt an (item, target, oid) test reader to the scheduler's per-poll reader factory."""
+    return lambda item, target: lambda oid: reader(item, target, oid)
+
+
 def finish(scheduler):
     assert scheduler._future is not None
     scheduler._future.result(timeout=5)
@@ -49,7 +54,7 @@ def test_scheduler_polls_only_pinned_oids_and_queues_pinned_records(tmp_path):
         return "253"
 
     now = [1.0]
-    scheduler = ScheduledTelemetry(lambda: [plan_item()], book, reader, clock=lambda: now[0], wall_clock=lambda: NOW)
+    scheduler = ScheduledTelemetry(lambda: [plan_item()], book, per_poll(reader), clock=lambda: now[0], wall_clock=lambda: NOW)
     try:
         scheduler.tick(queue); finish(scheduler)       # load plans
         scheduler.tick(queue); finish(scheduler)       # accept plans, start poll
@@ -76,7 +81,7 @@ def test_one_failing_oid_does_not_block_its_sibling(tmp_path):
             raise TimeoutError
         return "5"
 
-    scheduler = ScheduledTelemetry(lambda: [plan_item()], lambda: two, reader, clock=lambda: 1.0, wall_clock=lambda: NOW)
+    scheduler = ScheduledTelemetry(lambda: [plan_item()], lambda: two, per_poll(reader), clock=lambda: 1.0, wall_clock=lambda: NOW)
     try:
         for _ in range(2):
             scheduler.tick(queue); finish(scheduler)
@@ -98,7 +103,7 @@ def test_dead_device_costs_two_timeouts_not_one_per_pinned_oid(tmp_path):
         calls.append(oid)
         raise TimeoutError
 
-    scheduler = ScheduledTelemetry(lambda: [plan_item()], lambda: many, reader, clock=lambda: 1.0, wall_clock=lambda: NOW)
+    scheduler = ScheduledTelemetry(lambda: [plan_item()], lambda: many, per_poll(reader), clock=lambda: 1.0, wall_clock=lambda: NOW)
     try:
         for _ in range(2):
             scheduler.tick(queue); finish(scheduler)
@@ -121,7 +126,7 @@ def test_a_success_resets_the_timeout_count(tmp_path):
             raise TimeoutError
         return "7"
 
-    scheduler = ScheduledTelemetry(lambda: [plan_item()], lambda: many, reader, clock=lambda: 1.0, wall_clock=lambda: NOW)
+    scheduler = ScheduledTelemetry(lambda: [plan_item()], lambda: many, per_poll(reader), clock=lambda: 1.0, wall_clock=lambda: NOW)
     try:
         for _ in range(2):
             scheduler.tick(queue); finish(scheduler)
@@ -138,7 +143,7 @@ def test_integration_without_a_pin_is_never_polled(tmp_path):
     queue = SQLiteQueue(CollectorConfig(tmp_path / "q.db"))
     calls = []
     scheduler = ScheduledTelemetry(
-        lambda: [plan_item()], lambda: ContractBook({}), lambda *a: calls.append(a) or "1", clock=lambda: 1.0,
+        lambda: [plan_item()], lambda: ContractBook({}), per_poll(lambda *a: calls.append(a) or "1"), clock=lambda: 1.0,
     )
     try:
         for _ in range(2):
@@ -148,6 +153,35 @@ def test_integration_without_a_pin_is_never_polled(tmp_path):
         scheduler.close()
         queue.close()
     assert calls == []
+
+
+def test_one_reader_is_built_per_device_poll_and_shared_by_all_its_oids(tmp_path):
+    oids = [f"1.3.6.1.4.1.9999.{n}.1.0" for n in range(1, 5)]
+    many = ContractBook({k: v for o in oids for k, v in book(o).pins.items()})
+    queue = SQLiteQueue(CollectorConfig(tmp_path / "q.db"))
+    opened, read = [], []
+
+    def factory(item, target):
+        opened.append((item["integration_id"], target.host))
+        return lambda oid: read.append((len(opened), oid)) or "1"
+
+    now = [1.0]
+    scheduler = ScheduledTelemetry(lambda: [plan_item()], lambda: many, factory, clock=lambda: now[0], wall_clock=lambda: NOW)
+    try:
+        scheduler.tick(queue); finish(scheduler)       # load plans
+        scheduler.tick(queue); finish(scheduler)       # first poll
+        scheduler.tick(queue)                          # enqueue
+        assert opened == [(INTEGRATION, "192.0.2.1")]
+        assert read == [(1, oid) for oid in sorted(oids)]
+        now[0] = 62.0                                  # next interval: a fresh reader, never reused across polls
+        scheduler.tick(queue); finish(scheduler)       # plan refresh is due first
+        scheduler.tick(queue); finish(scheduler)       # second poll
+        scheduler.tick(queue)
+    finally:
+        scheduler.close()
+        queue.close()
+    assert len(opened) == 2
+    assert [n for n, _ in read] == [1] * len(oids) + [2] * len(oids)
 
 
 class Session:
