@@ -301,12 +301,13 @@ async def ingest_reading(
             attributes=attributes or {},
         )
         .on_conflict_do_nothing(constraint="uq_telemetry_reading_collector_dedup")
-        .returning(TelemetryReading.id)
+        .returning(TelemetryReading)
     )
-    reading_id = (await db.execute(statement)).scalar_one_or_none()
-    if reading_id is not None:
-        reading = await db.get(TelemetryReading, reading_id)
-        assert reading is not None
+    # RETURNING the whole row yields the persistent, identity-mapped entity a follow-up `db.get` would have loaded
+    # (telemetry_reading has no triggers and no relationships), without the extra SELECT per accepted record.
+    reading = (await db.execute(statement)).scalar_one_or_none()
+    reading_id = reading.id if reading is not None else None
+    if reading is not None:
         # A delayed edge replay for a day already compacted is incorporated into the
         # authoritative daily statistics; occurred_at, never receipt time, chooses it.
         # The merge is decided before alarm evaluation so that a replay of an already-counted record (Issue #128 / G4-R)

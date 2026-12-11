@@ -18,8 +18,10 @@ from app.application.bulk_import.commit import RowCommitResult
 from app.application.bulk_import.resolvers import (
     RowRejected,
     optional_int,
+    optional_str_bounded,
     require_int,
     require_str,
+    require_str_bounded,
     resolve_managed_asset_by_tag,
     resolve_rack_model_revision,
     resolve_room,
@@ -33,8 +35,8 @@ from app.domain.physical.models import Rack
 
 async def commit_row(db: AsyncSession, *, job: BulkImportJob, row: BulkImportRow, mode: str) -> RowCommitResult:
     raw = row.raw_data
-    asset_tag = require_str(raw.get("asset_tag"), "asset_tag")
-    rack_name = require_str(raw.get("rack_name"), "rack_name")
+    asset_tag = require_str_bounded(raw.get("asset_tag"), "asset_tag", max_length=64)
+    rack_name = require_str_bounded(raw.get("rack_name"), "rack_name", max_length=128)
     manufacturer = require_str(raw.get("manufacturer"), "manufacturer")
     model_name = require_str(raw.get("model_name"), "model_name")
     revision_number = optional_int(raw.get("revision_number"), "revision_number")
@@ -45,8 +47,8 @@ async def commit_row(db: AsyncSession, *, job: BulkImportJob, row: BulkImportRow
     x_mm = optional_int(raw.get("x_mm"), "x_mm")
     y_mm = optional_int(raw.get("y_mm"), "y_mm")
     rotation_deg = optional_int(raw.get("rotation_deg"), "rotation_deg")
-    owner = raw.get("owner") or None
-    notes = raw.get("notes") or None
+    owner = optional_str_bounded(raw.get("owner"), "owner", max_length=128)
+    notes = optional_str_bounded(raw.get("notes"), "notes", max_length=2000)
 
     model_revision = await resolve_rack_model_revision(
         db, manufacturer=manufacturer, model_name=model_name, revision_number=revision_number

@@ -439,7 +439,7 @@ async def _project_reading_best_effort(db: AsyncSession, *, reading_id: uuid.UUI
 async def _ingest_prelocked_collector_telemetry(
     db: AsyncSession, *, collector: Collector, body: TelemetryBatchIn, eligible_integrations: frozenset[uuid.UUID],
 ) -> TelemetryBatchOut:
-    from app.application.collector_service import current_assignment
+    from app.application.collector_service import current_assignments_bulk
 
     results: list[TelemetryAck] = []
     open_holds = set(
@@ -453,8 +453,11 @@ async def _ingest_prelocked_collector_telemetry(
             )
         ).scalars()
     )
+    # One assignment query per batch, not per record (a batch carries up to 500 records). The ownership check is still
+    # applied to every record below, against this snapshot taken under the batch's rule lock.
+    assignments = await current_assignments_bulk(db, list({record.integration_id for record in body.records}))
     for record in body.records:
-        assignment = await current_assignment(db, record.integration_id)
+        assignment = assignments.get(record.integration_id)
         if record.integration_id not in eligible_integrations or assignment is None or assignment.collector_id != collector.id:
             results.append(TelemetryAck(dedup_key=record.dedup_key, status="rejected", error="NOT_ASSIGNED"))
             continue

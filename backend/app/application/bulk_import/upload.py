@@ -5,6 +5,8 @@ trusted by extension or declared content-type, mirroring app/api/v1/floor_plans.
 
 import hashlib
 
+from fastapi import UploadFile
+
 from app.application.bulk_import.limits import MAX_BULK_IMPORT_FILE_SIZE_BYTES
 from app.core.errors import ApiError
 from app.domain.bulk_import.models import IMPORT_MODES
@@ -31,3 +33,10 @@ def validate_upload_bytes(content: bytes) -> str:
             detail="File content is not recognized as an XLSX workbook (checked by content, not filename).",
         )
     return hashlib.sha256(content).hexdigest()
+
+
+async def read_validated_upload(file: UploadFile) -> tuple[bytes, str]:
+    """Read at most MAX_BULK_IMPORT_FILE_SIZE_BYTES + 1 bytes and validate size + XLSX magic."""
+    content = await file.read(MAX_BULK_IMPORT_FILE_SIZE_BYTES + 1)
+    file_hash = validate_upload_bytes(content)
+    return content, file_hash

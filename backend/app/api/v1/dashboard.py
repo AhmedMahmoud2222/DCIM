@@ -143,21 +143,22 @@ async def get_dashboard_summary(
     floors_count = (await db.execute(select(func.count()).select_from(Floor))).scalar_one()
     rooms_count = (await db.execute(select(func.count()).select_from(Room))).scalar_one()
 
-    rack_q = select(RackPlacement.rack_id).where(RackPlacement.effective_to.is_(None))
-    if room_ids is not None:
-        rack_q = rack_q.where(RackPlacement.room_id.in_(room_ids))
-    rack_ids_in_scope = set((await db.execute(rack_q)).scalars().all())
-    racks_count = len(rack_ids_in_scope) if room_ids is not None else (
-        await db.execute(select(func.count()).select_from(Rack))
-    ).scalar_one()
-
-    equip_q = select(EquipmentPlacement.equipment_id).where(EquipmentPlacement.effective_to.is_(None))
-    if room_ids is not None:
-        equip_q = equip_q.where(EquipmentPlacement.room_id.in_(room_ids))
-    equipment_ids_in_scope = set((await db.execute(equip_q)).scalars().all())
-    equipment_count = len(equipment_ids_in_scope) if room_ids is not None else (
-        await db.execute(select(func.count()).select_from(Equipment))
-    ).scalar_one()
+    # Counts only: with no location filter every rack/equipment row counts; with one, the distinct assets currently
+    # placed in the filtered rooms count. Neither branch pulls the IDs into Python.
+    racks_in_scope = None
+    if room_ids is None:
+        racks_count = (await db.execute(select(func.count()).select_from(Rack))).scalar_one()
+        equipment_count = (await db.execute(select(func.count()).select_from(Equipment))).scalar_one()
+    else:
+        current_in_rooms = and_(RackPlacement.effective_to.is_(None), RackPlacement.room_id.in_(room_ids))
+        racks_in_scope = select(RackPlacement.rack_id).where(current_in_rooms)
+        racks_count = (
+            await db.execute(select(func.count(func.distinct(RackPlacement.rack_id))).where(current_in_rooms))
+        ).scalar_one()
+        equip_q = select(func.count(func.distinct(EquipmentPlacement.equipment_id))).where(
+            EquipmentPlacement.effective_to.is_(None), EquipmentPlacement.room_id.in_(room_ids)
+        )
+        equipment_count = (await db.execute(equip_q)).scalar_one()
 
     power_nodes_stmt = select(func.count()).select_from(PowerNode).where(PowerNode.retired_at.is_(None))
     power_nodes_count = (await db.execute(power_nodes_stmt)).scalar_one()
@@ -169,19 +170,13 @@ async def get_dashboard_summary(
 
     # --------------------------------------------------------------- rack summary
     total_racks = racks_count
-    occupied_rack_ids = set(
-        (
-            await db.execute(
-                select(EquipmentPlacement.rack_id).where(
-                    EquipmentPlacement.effective_to.is_(None), EquipmentPlacement.placement_type == "rack_mounted",
-                    EquipmentPlacement.rack_id.isnot(None),
-                )
-            )
-        ).scalars().all()
+    occupied_q = select(func.count(func.distinct(EquipmentPlacement.rack_id))).where(
+        EquipmentPlacement.effective_to.is_(None), EquipmentPlacement.placement_type == "rack_mounted",
+        EquipmentPlacement.rack_id.isnot(None),
     )
-    if room_ids is not None:
-        occupied_rack_ids &= rack_ids_in_scope
-    occupied_racks = len(occupied_rack_ids)
+    if racks_in_scope is not None:
+        occupied_q = occupied_q.where(EquipmentPlacement.rack_id.in_(racks_in_scope))
+    occupied_racks = (await db.execute(occupied_q)).scalar_one()
     rack_summary = RackSummaryOut(
         total_racks=total_racks, occupied_racks=occupied_racks, available_racks=max(total_racks - occupied_racks, 0)
     )

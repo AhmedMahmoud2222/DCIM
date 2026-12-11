@@ -41,10 +41,15 @@ from app.application.placement_service import (
     retire_equipment_placement,
 )
 from app.application.power_capacity import (
+    CapacityException,
+    classify_equipment_redundancy_from_snapshot,
     derive_node_capacity_exceptions,
+    derive_node_capacity_exceptions_from_snapshot,
     equipment_power_summary,
     get_capacity_figures,
     get_current_capacity,
+    load_equipment_feed_batch,
+    load_power_graph_snapshot,
 )
 from app.application.power_graph import (
     GraphTraversalBounded,
@@ -1241,19 +1246,9 @@ async def list_capacity_exceptions(
             ).where(PowerCapacity.effective_to.is_(None), PowerNode.retired_at.is_(None))
         )
     ).all()
-    out: list[CapacityExceptionOut] = []
-    for node_id, label in nodes:
-        for exc in await derive_node_capacity_exceptions(db, node_id, label):
-            out.append(
-                CapacityExceptionOut(
-                    code=exc.code, severity=exc.severity, power_node_id=exc.power_node_id, label=label,
-                    message=exc.message, observed_value=exc.observed_value, threshold=exc.threshold,
-                )
-            )
-
     # Redundancy exceptions: every equipment_power_input node's owning equipment,
     # deduplicated (two feed nodes for one equipment item must only be checked once).
-    equipment_ids = (
+    owning_asset_ids = (
         await db.execute(
             select(PowerNode.owning_asset_id).where(
                 PowerNode.node_type == "equipment_power_input", PowerNode.retired_at.is_(None),
@@ -1261,12 +1256,45 @@ async def list_capacity_exceptions(
             ).distinct()
         )
     ).scalars().all()
-    equipment_ids = [e for e in equipment_ids if e is not None]
-    for equipment_id in equipment_ids:
-        if equipment_id is None:
-            continue
-        summary = await equipment_power_summary(db, equipment_id)
-        if summary.redundancy_classification == "degraded":
+    equipment_ids = [e for e in owning_asset_ids if e is not None]
+
+    # Same batch path as dashboard.py's exception endpoints
+    # (docs/history/PHASE3_N1_CORRECTION_REPORT.md): one shared snapshot + equipment feed batch
+    # instead of a per-node BFS and a per-equipment traversal. When the snapshot is
+    # truncated, fall back to the original per-node functions for the whole request.
+    node_exceptions: list[tuple[str, list[CapacityException]]] = []
+    redundancy: list[tuple[uuid.UUID, str]] = []
+    snapshot = await load_power_graph_snapshot(db)
+    if not snapshot.truncated:
+        feed_nodes_by_asset, feed_label_by_node = await load_equipment_feed_batch(db, equipment_ids)
+        memo: dict = {}
+        for node_id, label in nodes:
+            node_exceptions.append(
+                (label, derive_node_capacity_exceptions_from_snapshot(snapshot, node_id, label, memo))
+            )
+        for equipment_id in equipment_ids:
+            summary = classify_equipment_redundancy_from_snapshot(
+                snapshot, equipment_id, feed_nodes_by_asset.get(equipment_id, []), feed_label_by_node, memo
+            )
+            redundancy.append((equipment_id, summary.redundancy_classification))
+    else:
+        for node_id, label in nodes:
+            node_exceptions.append((label, await derive_node_capacity_exceptions(db, node_id, label)))
+        for equipment_id in equipment_ids:
+            summary = await equipment_power_summary(db, equipment_id)
+            redundancy.append((equipment_id, summary.redundancy_classification))
+
+    out: list[CapacityExceptionOut] = []
+    for label, excs in node_exceptions:
+        for exc in excs:
+            out.append(
+                CapacityExceptionOut(
+                    code=exc.code, severity=exc.severity, power_node_id=exc.power_node_id, label=label,
+                    message=exc.message, observed_value=exc.observed_value, threshold=exc.threshold,
+                )
+            )
+    for equipment_id, classification in redundancy:
+        if classification == "degraded":
             out.append(
                 CapacityExceptionOut(
                     code="REDUNDANCY_DEGRADED", severity="warning", power_node_id=equipment_id,
@@ -1275,7 +1303,7 @@ async def list_capacity_exceptions(
                     observed_value=None, threshold=None,
                 )
             )
-        elif summary.redundancy_classification == "single_feed":
+        elif classification == "single_feed":
             out.append(
                 CapacityExceptionOut(
                     code="POWER_PATH_MISSING", severity="info", power_node_id=equipment_id, label=str(equipment_id),

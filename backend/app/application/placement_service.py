@@ -111,6 +111,16 @@ async def get_current_rack_placement(db: AsyncSession, rack_id: uuid.UUID) -> Ra
     return (await db.execute(stmt)).scalar_one_or_none()
 
 
+async def get_current_rack_placements(
+    db: AsyncSession, rack_ids: list[uuid.UUID]
+) -> dict[uuid.UUID, RackPlacement]:
+    """Current placement per rack for a whole page in one query; a rack with none is absent from the result."""
+    if not rack_ids:
+        return {}
+    stmt = select(RackPlacement).where(RackPlacement.rack_id.in_(rack_ids), RackPlacement.effective_to.is_(None))
+    return {p.rack_id: p for p in (await db.execute(stmt)).scalars().all()}
+
+
 async def observe_rack_placement(db: AsyncSession, rack_id: uuid.UUID) -> ObservedPlacement:
     return ObservedPlacement(await get_current_rack_placement(db, rack_id))
 
@@ -214,6 +224,18 @@ async def get_current_equipment_placement(db: AsyncSession, equipment_id: uuid.U
         EquipmentPlacement.equipment_id == equipment_id, EquipmentPlacement.effective_to.is_(None)
     )
     return (await db.execute(stmt)).scalar_one_or_none()
+
+
+async def get_current_equipment_placements(
+    db: AsyncSession, equipment_ids: list[uuid.UUID]
+) -> dict[uuid.UUID, EquipmentPlacement]:
+    """Current placement per equipment item for a whole page in one query; an unplaced item is absent from the result."""
+    if not equipment_ids:
+        return {}
+    stmt = select(EquipmentPlacement).where(
+        EquipmentPlacement.equipment_id.in_(equipment_ids), EquipmentPlacement.effective_to.is_(None)
+    )
+    return {p.equipment_id: p for p in (await db.execute(stmt)).scalars().all()}
 
 
 async def move_equipment(

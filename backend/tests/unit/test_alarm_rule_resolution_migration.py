@@ -27,8 +27,9 @@ def test_resolution_migration_follows_aggregate_lineage_as_single_head():
     # the FK-index migration (0057) follows 0056, and alarm subject-key migration 0058
     # follows 0057, and the idempotency principal-scope migration 0059 (issue #337) follows 0058,
     # and the alarm severity migration 0060 follows 0059, and lifecycle settings 0061 follows 0060,
-    # so 0061 is the single head.
-    assert directory.get_heads() == ["0061_lifecycle_settings"]
+    # and the alarm opened_at indexes 0062 follow 0061, so 0062 is the single head.
+    assert directory.get_heads() == ["0062_alarm_opened_at_indexes"]
+    assert directory.get_revision("0062_alarm_opened_at_indexes").down_revision == "0061_lifecycle_settings"
     assert directory.get_revision("0061_lifecycle_settings").down_revision == "0060_alarm_severity"
     assert directory.get_revision("0060_alarm_severity").down_revision == "0059_idempotency_principal"
     assert directory.get_revision("0055_alarm_rule_resolution").down_revision == "0051_aggregate_lineage"
