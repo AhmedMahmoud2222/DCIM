@@ -2,6 +2,7 @@
 never by hiding a button). Create / edit / activate / deactivate / delete users and manage
 their group memberships. Safeguards live in app/application/user_admin_service.py."""
 
+import asyncio
 import uuid
 from datetime import UTC, datetime
 
@@ -215,7 +216,9 @@ async def create_user(
     for gid in group_ids:
         await assert_can_assign_group(db, ctx, gid)
 
-    user = User(email=email, full_name=full_name, password_hash=hash_password(body.password), is_active=body.is_active)
+    # Argon2 is CPU-bound; hash off the event loop (plain string in, plain string out).
+    password_hash = await asyncio.to_thread(hash_password, body.password)
+    user = User(email=email, full_name=full_name, password_hash=password_hash, is_active=body.is_active)
     db.add(user)
     await db.flush()
     if role is not None:
@@ -268,7 +271,7 @@ async def update_user(
                 await _revoke_refresh_tokens(db, user.id)
         if body.password is not None:
             validate_password(body.password)
-            user.password_hash = hash_password(body.password)
+            user.password_hash = await asyncio.to_thread(hash_password, body.password)
             after["password"] = "changed"
             await _revoke_refresh_tokens(db, user.id)
         if body.group_ids is not None:

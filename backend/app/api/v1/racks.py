@@ -25,7 +25,7 @@ from app.application.access_control import (
 from app.application.audit_service import write_audit_log
 from app.application.bulk_import.service import create_job as create_bulk_import_job
 from app.application.bulk_import.templates import build_rack_template
-from app.application.bulk_import.upload import validate_mode, validate_upload_bytes
+from app.application.bulk_import.upload import read_validated_upload, validate_mode
 from app.application.concurrency import check_version_match, require_if_match
 from app.application.idempotency import (
     ClaimRef,
@@ -41,6 +41,7 @@ from app.application.outbox_service import write_outbox_event
 from app.application.placement_service import (
     PlacementConflict,
     get_current_rack_placement,
+    get_current_rack_placements,
     lock_rack_placement_and_recheck_scope,
     move_rack,
     observe_rack_placement,
@@ -117,8 +118,15 @@ class RackMoveIn(BaseModel):
     boundary_exception_reason: str | None = Field(default=None, max_length=500)
 
 
-async def _serialize_rack(db: AsyncSession, rack: Rack, asset: ManagedAsset) -> RackOut:
-    placement = await get_current_rack_placement(db, rack.id)
+async def _serialize_rack(
+    db: AsyncSession, rack: Rack, asset: ManagedAsset, *, placements: dict | None = None,
+) -> RackOut:
+    """`placements` is a page's preloaded current placements keyed by rack id (see `list_racks`); a rack absent from it
+    has no current placement. Without it, the single rack's placement is read here."""
+    if placements is None:
+        placement = await get_current_rack_placement(db, rack.id)
+    else:
+        placement = placements.get(rack.id)
     return RackOut(
         id=rack.id,
         asset_tag=asset.asset_tag,
@@ -250,7 +258,8 @@ async def list_racks(
             .limit(pagination.limit)
         )
     ).all()
-    items = [await _serialize_rack(db, rack, asset) for rack, asset in rows]
+    placements = await get_current_rack_placements(db, [rack.id for rack, _ in rows])
+    items = [await _serialize_rack(db, rack, asset, placements=placements) for rack, asset in rows]
     return Page(items=items, total=total, limit=pagination.limit, offset=pagination.offset)
 
 
@@ -282,8 +291,7 @@ async def upload_rack_import_job(
     trusted by extension/declared content-type), size-capped, and dispatched to a Celery
     task rather than parsed inline (202 + a job resource the caller polls)."""
     validate_mode(mode)
-    content = await file.read()
-    file_hash = validate_upload_bytes(content)
+    content, file_hash = await read_validated_upload(file)
 
     storage = get_storage_backend()
     storage_key = f"{file_hash}.xlsx"

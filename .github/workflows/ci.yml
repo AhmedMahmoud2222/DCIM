@@ -191,8 +191,20 @@ jobs:
       - name: Install the OCR engine for the real-OCR extraction tests
         # Not continue-on-error: REQUIRE_REAL_OCR=1 makes the tests fail, not skip, without it.
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends tesseract-ocr tesseract-ocr-eng
+          # The runner's package mirror sometimes reports the package as missing for a
+          # moment; refresh the index and retry before failing the job.
+          for attempt in 1 2 3; do
+            if sudo apt-get update -qq \
+              && sudo apt-get install -y -qq --no-install-recommends tesseract-ocr tesseract-ocr-eng; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "tesseract-ocr install failed after 3 attempts" >&2
+              exit 1
+            fi
+            echo "tesseract-ocr install attempt $attempt failed; retrying in 20s" >&2
+            sleep 20
+          done
           tesseract --version
       - name: Install clamd for the real-scanner tests
         # tests/integration/test_clamd_real.py runs the production scanner class against a real
@@ -709,8 +721,20 @@ jobs:
       - name: Install the OCR engine for the real-OCR extraction tests
         # Not continue-on-error: REQUIRE_REAL_OCR=1 makes the tests fail, not skip, without it.
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends tesseract-ocr tesseract-ocr-eng
+          # The runner's package mirror sometimes reports the package as missing for a
+          # moment; refresh the index and retry before failing the job.
+          for attempt in 1 2 3; do
+            if sudo apt-get update -qq \
+              && sudo apt-get install -y -qq --no-install-recommends tesseract-ocr tesseract-ocr-eng; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "tesseract-ocr install failed after 3 attempts" >&2
+              exit 1
+            fi
+            echo "tesseract-ocr install attempt $attempt failed; retrying in 20s" >&2
+            sleep 20
+          done
           tesseract --version
       - name: Report the resolved dependency set
         run: pip freeze

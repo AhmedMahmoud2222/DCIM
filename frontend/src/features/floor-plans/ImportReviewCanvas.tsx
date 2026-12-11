@@ -63,7 +63,8 @@ export function ImportReviewCanvas({
   snapMm,
   canvasWidthPx = 880,
 }: Props) {
-  const cal: DisplayCal = calibration ?? provisionalCalibration(source);
+  // Stable identity matters: cal feeds the viewport and entity-shape memos below.
+  const cal: DisplayCal = useMemo(() => calibration ?? provisionalCalibration(source), [calibration, source]);
   const calibrated = calibration != null;
   const svgRef = useRef<SVGSVGElement | null>(null);
   const [drag, setDrag] = useState<{ id: string; startX: number; startY: number; dx: number; dy: number } | null>(null);
@@ -128,7 +129,8 @@ export function ImportReviewCanvas({
     onMove(candidate, { cx, cy });
   };
 
-  const entityShapes = (source?.entities ?? []).slice(0, 4000).map((e, i) => {
+  // Up to 4000 static drawing shapes: rebuild only when the drawing, calibration or viewport changes, not on drag moves.
+  const entityShapes = useMemo(() => (source?.entities ?? []).slice(0, 4000).map((e, i) => {
     if (e.kind === "text") return null;
     if (e.kind === "rect" && e.cx != null && e.cy != null && e.width && e.height) {
       const r = rectSourceToMm(cal, { cx: e.cx, cy: e.cy, width: e.width, height: e.height, rotation_deg: e.rotation_deg });
@@ -148,7 +150,7 @@ export function ImportReviewCanvas({
       );
     }
     return null;
-  });
+  }), [source, cal, vp]);
 
   return (
     <div data-testid="import-review-canvas" data-calibrated={calibrated ? "true" : "false"}>

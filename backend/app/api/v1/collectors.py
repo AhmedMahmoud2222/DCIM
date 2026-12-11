@@ -699,14 +699,22 @@ async def discovery_plan(
         )
     ).scalars().all()
     out = []
+    # `build_plan` depends only on the device profile, and many integrations share one: resolve each profile once per
+    # request instead of once per integration (up to MAX_PLAN_INTEGRATIONS x its queries). Read-only, never mutated.
+    plans: dict[uuid.UUID, dict] = {}
     for integration in rows:
         config = integration.config or {}
+        plan = None
+        if integration.device_profile_id:
+            if integration.device_profile_id not in plans:
+                plans[integration.device_profile_id] = await build_plan(db, integration.device_profile_id)
+            plan = plans[integration.device_profile_id]
         out.append(
             PlanIntegrationOut(
                 integration_id=integration.id, target_host=integration.target_host, target_port=integration.target_port,
                 snmp_version=config.get("version"), snmpv3=config.get("snmpv3"),
                 poll_interval_seconds=integration.poll_interval_seconds,
-                plan=await build_plan(db, integration.device_profile_id) if integration.device_profile_id else None,
+                plan=plan,
             )
         )
     return out
