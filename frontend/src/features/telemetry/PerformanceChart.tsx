@@ -1,4 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
+import { memo } from "react";
 
 import { useHasPermission } from "@/features/auth/useAuthorization";
 import { AlarmRule, listAlarmRules } from "./alarmRulesApi";
@@ -17,7 +18,7 @@ async function integrationRules(integrationId: string) {
   return rules;
 }
 
-export function PerformanceChart({ series, start, end, pollSeconds }: { series: PerformanceSeries; start: string; end: string; pollSeconds?: number | null }) {
+function PerformanceChartView({ series, start, end, pollSeconds }: { series: PerformanceSeries; start: string; end: string; pollSeconds?: number | null }) {
   const canReadRules = useHasPermission("alarm:read");
   const rules = useQuery({ queryKey: ["telemetry-thresholds", series.integration_id], queryFn: () => integrationRules(series.integration_id), enabled: canReadRules });
   const applicable = (rules.data ?? []).filter(r => r.enabled && !r.needs_attention && r.metric === series.metric && r.unit === series.unit &&
@@ -66,3 +67,6 @@ export function PerformanceChart({ series, start, end, pollSeconds }: { series: 
     </details>
   </section>;
 }
+
+// The parent re-renders every few seconds (live polling and the freshness clock); skip when the props are unchanged.
+export const PerformanceChart = memo(PerformanceChartView);

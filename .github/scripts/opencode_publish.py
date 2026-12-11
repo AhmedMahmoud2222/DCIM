@@ -54,13 +54,15 @@ CHANGE_KEYS = {'delete': {'path', 'op'}, 'add': {'path', 'op', 'size', 'sha256',
 # Authorization and credential controls the agent may never change. The App has no
 # `workflows` permission either; this list also covers non-workflow control files.
 PROTECTED_PREFIXES = (
-    '.github/acceptance/', '.github/agents/',
+    '.github/acceptance/', '.github/agents/', '.github/scripts/',
     '.github/workflows/', '.github/opencode/', '.github/codeowners', '.github/dependabot.yml',
     '.opencode/', 'docs/security/opencode_agent_authority.md', 'opencode.json', 'opencode.jsonc',
 )
-# .github/scripts/ci_ and tests/ci/ hold the CI route, the required-check gates and
-# their tests (docs/ci/CI_ARCHITECTURE_ADR.md): an agent PR must not choose its own CI scope.
+# .github/scripts/ and tests/ci/ hold CI, agent-publisher, and deployment-check controls:
+# an agent PR must not weaken its own or another agent's write boundary or CI scope.
 PROTECTED_BASENAME_PREFIXES = ('.github/scripts/opencode_', 'tests/deployment/test_opencode_',
+                               'tests/deployment/test_claude_', 'tests/deployment/check_workflows.py',
+                               'tests/deployment/check_compose.py',
                                'tests/deployment/mutation_check', 'tests/deployment/fixtures/',
                                'tests/deployment/opencode_validation/', '.github/scripts/ci_',
                                'tests/ci/')

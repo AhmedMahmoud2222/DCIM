@@ -25,7 +25,7 @@ from app.application.access_control import (
 from app.application.audit_service import write_audit_log
 from app.application.bulk_import.service import create_job as create_bulk_import_job
 from app.application.bulk_import.templates import build_equipment_template
-from app.application.bulk_import.upload import validate_mode, validate_upload_bytes
+from app.application.bulk_import.upload import read_validated_upload, validate_mode
 from app.application.concurrency import lock_versioned_row, require_if_match
 from app.application.equipment_instantiation_service import (
     InstantiationRejected,
@@ -52,6 +52,7 @@ from app.application.outbox_service import write_outbox_event
 from app.application.placement_service import (
     PlacementConflict,
     get_current_equipment_placement,
+    get_current_equipment_placements,
     move_equipment,
     retire_equipment_placement,
 )
@@ -351,7 +352,8 @@ async def list_equipment(
         ).where(EquipmentPlacement.rack_id == rack_id)
     total = (await db.execute(count_stmt)).scalar_one()
     rows = (await db.execute(stmt.order_by(Equipment.created_at.desc()).offset(pagination.offset).limit(pagination.limit))).all()
-    placements = [await get_current_equipment_placement(db, equipment.id) for equipment, _ in rows]
+    by_equipment = await get_current_equipment_placements(db, [equipment.id for equipment, _ in rows])
+    placements = [by_equipment.get(equipment.id) for equipment, _ in rows]
     lookup = await _location_lookup(db, [p for p in placements if p is not None])
     items = [
         await _serialize_equipment(
@@ -380,8 +382,7 @@ async def upload_equipment_import_job(
     ctx=Depends(require_permission("equipment:import")),
 ) -> BulkImportJobOut:
     validate_mode(mode)
-    content = await file.read()
-    file_hash = validate_upload_bytes(content)
+    content, file_hash = await read_validated_upload(file)
 
     storage = get_storage_backend()
     storage_key = f"{file_hash}.xlsx"

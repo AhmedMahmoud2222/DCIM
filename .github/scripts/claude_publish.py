@@ -33,6 +33,12 @@ import urllib.request
 
 APPROVED_BASE_REF = 'main'
 SHA_RE = re.compile(r'^[0-9a-f]{40}$')
+REPO_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,99}/[A-Za-z0-9._-]{1,100}$')
+NUMBER_RE = re.compile(r'^[1-9][0-9]{0,9}$')
+COMMENT_ID_RE = re.compile(r'^[1-9][0-9]{0,19}$')
+API_PATH_RE = re.compile(r'^/[A-Za-z0-9._/%?=&+-]{1,500}$')
+GITHUB_API_ORIGIN = 'https://api.github.com'
+GITHUB_GRAPHQL_URL = 'https://api.github.com/graphql'
 REQUEST_TIMEOUT = 20
 MAX_FILES = 100
 MAX_FILE_BYTES = 1 << 20
@@ -92,11 +98,11 @@ def target_from_env() -> dict:
         'authorized_sha': os.environ.get('CLAUDE_GUARD_AUTHORIZED_SHA', ''),
         'comment_id': os.environ.get('CLAUDE_GUARD_COMMENT_ID', ''),
     }
-    if not re.fullmatch(r'[A-Za-z0-9._-]+/[A-Za-z0-9._-]+', target['repository']) \
-            or not target['number'].isdigit() \
+    if not REPO_RE.fullmatch(target['repository']) \
+            or not NUMBER_RE.fullmatch(target['number']) \
             or not SHA_RE.match(target['authorized_sha']) \
             or not re.fullmatch(r'[A-Za-z0-9._/-]{1,255}', target['head_ref']) \
-            or (target['comment_id'] and not target['comment_id'].isdigit()):
+            or (target['comment_id'] and not COMMENT_ID_RE.fullmatch(target['comment_id'])):
         raise Denied('guard target is missing or malformed')
     target['number'] = int(target['number'])
     return target
@@ -125,11 +131,60 @@ def workdir() -> str:
 # ---------------------------------------------------------------------------- GitHub API
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse all 30x redirects so Authorization headers can never be forwarded off-origin."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise Denied(f'GitHub API redirect ({code}) refused')
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+def validated_github_endpoints() -> tuple[str, str]:
+    """Return validated (rest_base, graphql_url) without allowing untrusted API hosts.
+
+    Production (including any GITHUB_ACTIONS=true run) strictly pins https://api.github.com.
+    Local subprocess unit tests may opt into http://127.0.0.1:<port> only when
+    GITHUB_ACTIONS != 'true' and CLAUDE_PUBLISH_TEST_LOOPBACK == '1'.
+    """
+    raw = os.environ.get('GITHUB_API_URL', GITHUB_API_ORIGIN).strip()
+    if not raw or any(ord(ch) <= 32 or ord(ch) == 127 for ch in raw):
+        raise Denied('GITHUB_API_URL is malformed')
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        port = parsed.port
+    except ValueError:
+        raise Denied('GITHUB_API_URL is malformed') from None
+    if parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:
+        raise Denied('GITHUB_API_URL contains disallowed URL components')
+
+    path = parsed.path.rstrip('/')
+    if parsed.scheme == 'https' and (parsed.hostname or '').lower() == 'api.github.com' \
+            and port in (None, 443) and path == '':
+        return GITHUB_API_ORIGIN, GITHUB_GRAPHQL_URL
+
+    allow_loopback = (
+        os.environ.get('GITHUB_ACTIONS', '').lower() != 'true'
+        and os.environ.get('CLAUDE_PUBLISH_TEST_LOOPBACK') == '1'
+    )
+    if allow_loopback and parsed.scheme == 'http' and parsed.hostname == '127.0.0.1' \
+            and isinstance(port, int) and 1 <= port <= 65535 and path in ('', '/api/v3'):
+        origin = f'http://127.0.0.1:{int(port)}'
+        if path == '/api/v3':
+            return f'{origin}/api/v3', f'{origin}/api/graphql'
+        return origin, f'{origin}/graphql'
+
+    raise Denied('GITHUB_API_URL must be https://api.github.com')
+
+
 def api(method: str, path: str, body: object = None) -> tuple[int, object]:
     token = os.environ.get('CLAUDE_GUARD_TOKEN', '')
     if not token:
         raise Denied('guard token unavailable')
-    base = os.environ.get('GITHUB_API_URL', 'https://api.github.com').rstrip('/')
+    if not API_PATH_RE.fullmatch(path) or '..' in path.split('/'):
+        raise Denied('GitHub API path is invalid')
+    base, _graphql_url = validated_github_endpoints()
     data = None if body is None else json.dumps(body).encode()
     request = urllib.request.Request(base + path, data=data, method=method, headers={
         'Authorization': f'Bearer {token}',
@@ -138,7 +193,7 @@ def api(method: str, path: str, body: object = None) -> tuple[int, object]:
         'Content-Type': 'application/json',
     })
     try:
-        with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:
+        with _NO_REDIRECT_OPENER.open(request, timeout=REQUEST_TIMEOUT) as response:
             return response.status, json.load(response)
     except urllib.error.HTTPError as error:
         if error.code == 404 and method == 'GET':
@@ -148,17 +203,15 @@ def api(method: str, path: str, body: object = None) -> tuple[int, object]:
 
 def graphql(query: str, variables: dict) -> dict:
     """POST one GraphQL operation. Transport errors and GraphQL errors both raise Denied."""
-    base = os.environ.get('GITHUB_API_URL', 'https://api.github.com').rstrip('/')
-    path = '/api/graphql' if base.endswith('/api/v3') else '/graphql'
-    root = base[:-len('/api/v3')] if base.endswith('/api/v3') else base
+    _base, graphql_url = validated_github_endpoints()
     token = os.environ.get('CLAUDE_GUARD_TOKEN', '')
     if not token:
         raise Denied('guard token unavailable')
-    request = urllib.request.Request(root + path, data=json.dumps({'query': query, 'variables': variables}).encode(),
+    request = urllib.request.Request(graphql_url, data=json.dumps({'query': query, 'variables': variables}).encode(),
                                      method='POST', headers={'Authorization': f'Bearer {token}',
                                                              'Content-Type': 'application/json'})
     try:
-        with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:
+        with _NO_REDIRECT_OPENER.open(request, timeout=REQUEST_TIMEOUT) as response:
             payload = json.load(response)
     except urllib.error.HTTPError as error:
         raise Denied(f'GitHub GraphQL returned {error.code}')
