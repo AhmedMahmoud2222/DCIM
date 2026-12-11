@@ -20,7 +20,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.application.audit_service import write_audit_log
 from app.application.bulk_import.commit import RowCommitResult
-from app.application.bulk_import.resolvers import RowRejected, cell_str, optional_float, optional_int
+from app.application.bulk_import.resolvers import (
+    RowRejected,
+    cell_str,
+    optional_decimal_bounded,
+    optional_int,
+    optional_str_bounded,
+)
 from app.application.catalog_designer_service import allocate_revision_number, clone_revision, lock_draft_revision_for_edit
 from app.application.outbox_service import write_outbox_event
 from app.core.errors import ConflictError, NotFoundError
@@ -45,11 +51,16 @@ def _scalar_overrides(raw: dict) -> dict:
     overrides: dict = {}
     for field_name in _REVISION_SCALAR_FIELDS:
         value: object
-        if field_name in ("width_value", "height_value", "depth_value", "weight_value", "rated_power_w",
-                          "typical_power_w", "max_power_w", "heat_dissipation_btu_hr"):
-            value = optional_float(raw.get(field_name), field_name)
+        if field_name in ("width_value", "height_value", "depth_value", "weight_value"):
+            value = optional_decimal_bounded(raw.get(field_name), field_name, precision=10, scale=3)
+        elif field_name in ("rated_power_w", "typical_power_w", "max_power_w"):
+            value = optional_decimal_bounded(raw.get(field_name), field_name, precision=10, scale=2, non_negative=True)
+        elif field_name == "heat_dissipation_btu_hr":
+            value = optional_decimal_bounded(raw.get(field_name), field_name, precision=10, scale=2)
         elif field_name == "rack_unit_height":
             value = optional_int(raw.get(field_name), field_name)
+        elif field_name == "mounting_orientation":
+            value = optional_str_bounded(raw.get(field_name), field_name, max_length=32)
         else:
             value = cell_str(raw.get(field_name))
         if value is not None:
@@ -102,11 +113,13 @@ async def _find_or_create_catalog_model(
 
 async def commit_row(db: AsyncSession, *, job: BulkImportJob, row: BulkImportRow, mode: str) -> RowCommitResult:
     raw = row.raw_data
-    manufacturer_name = cell_str(raw.get("manufacturer_name"))
+    manufacturer_name = optional_str_bounded(raw.get("manufacturer_name"), "manufacturer_name", max_length=128)
     category = cell_str(raw.get("category"))
-    model_name = cell_str(raw.get("model_name"))
+    model_name = optional_str_bounded(raw.get("model_name"), "model_name", max_length=128)
     if not manufacturer_name or not category or not model_name:
         raise RowRejected("model_name", "manufacturer_name, category, and model_name are all required.")
+    optional_str_bounded(raw.get("model_number"), "model_number", max_length=128)
+    optional_str_bounded(raw.get("subtype"), "subtype", max_length=64)
 
     if mode == "update_existing":
         revision_number = optional_int(raw.get("revision_number"), "revision_number")
