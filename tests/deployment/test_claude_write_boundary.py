@@ -258,7 +258,8 @@ class ProcessCase(unittest.TestCase):
 
     def env(self, **extra):
         env = {'PATH': os.environ.get('PATH', ''), 'SYSTEMROOT': os.environ.get('SYSTEMROOT', ''),
-               'GITHUB_API_URL': f'http://127.0.0.1:{self.port}', 'CLAUDE_GUARD_TOKEN': 'x',
+               'GITHUB_API_URL': f'http://127.0.0.1:{self.port}', 'CLAUDE_PUBLISH_TEST_LOOPBACK': '1',
+               'CLAUDE_GUARD_TOKEN': 'x',
                'CLAUDE_GUARD_REPOSITORY': REPO, 'CLAUDE_GUARD_NUMBER': '7', 'CLAUDE_GUARD_COMMENT_ID': '99',
                'CLAUDE_GUARD_HEAD_REF': 'feature/x', 'CLAUDE_GUARD_AUTHORIZED_SHA': SHA,
                'CLAUDE_PUBLISH_SNAPSHOT': str(self.dir / 'snapshot.json'),
@@ -648,6 +649,111 @@ class WorkflowBoundaryTests(unittest.TestCase):
         self.assertEqual(self.action['with']['allowed_bots'], '')
         self.assertNotIn('OPENCODE', self.text)
         self.assertNotIn('opencode_gate', self.text)
+
+
+class EndpointAndRedirectSecurityTests(ProcessCase):
+    """Wave 1 Package 2 (WP-A2): trusted GitHub API origin, redirect refusal, and ASCII target bounds."""
+
+    def test_untrusted_api_urls_are_rejected_without_network_calls(self):
+        bad_urls = (
+            'http://api.github.com',
+            'https://evil.example.com',
+            'https://api.github.com.evil.example',
+            'https://user:pass@api.github.com',
+            'https://api.github.com:8443',
+            'https://api.github.com/api/v3',
+            'https://api.github.com?x=1',
+            'https://api.github.com#frag',
+            f'http://127.0.0.1:{self.port}',  # rejected when CLAUDE_PUBLISH_TEST_LOOPBACK is unset
+        )
+        for bad in bad_urls:
+            result = self.run_script('preflight', GITHUB_API_URL=bad, CLAUDE_PUBLISH_TEST_LOOPBACK='')
+            self.assertEqual(result.returncode, 1, bad)
+            self.assertEqual(FakeGitHub.requests, [], bad)
+
+    def test_loopback_opt_in_is_refused_under_github_actions(self):
+        result = self.run_script(
+            'preflight',
+            GITHUB_API_URL=f'http://127.0.0.1:{self.port}',
+            CLAUDE_PUBLISH_TEST_LOOPBACK='1',
+            GITHUB_ACTIONS='true',
+        )
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(FakeGitHub.requests, [])
+
+    def test_redirects_never_forward_authorization_for_rest_or_graphql(self):
+        seen_followups: list[tuple[str, str | None]] = []
+
+        class RedirectHandler(BaseHTTPRequestHandler):
+            def _handle(self):
+                if self.path.startswith('/followed'):
+                    seen_followups.append((self.path, self.headers.get('Authorization')))
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b'{}')
+                    return
+                code = 307 if self.command == 'POST' else 302
+                target = f'http://127.0.0.1:{self.server.server_address[1]}/followed'
+                self.send_response(code)
+                self.send_header('Location', target)
+                self.end_headers()
+
+            def do_GET(self):  # noqa: N802
+                self._handle()
+
+            def do_POST(self):  # noqa: N802
+                length = int(self.headers.get('Content-Length') or 0)
+                if length:
+                    self.rfile.read(length)
+                self._handle()
+
+            def log_message(self, *args):
+                pass
+
+        srv = ThreadingHTTPServer(('127.0.0.1', 0), RedirectHandler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            old = dict(os.environ)
+            try:
+                os.environ.update({
+                    'GITHUB_API_URL': f'http://127.0.0.1:{port}',
+                    'CLAUDE_PUBLISH_TEST_LOOPBACK': '1',
+                    'CLAUDE_GUARD_TOKEN': 'secret-token',
+                })
+                os.environ.pop('GITHUB_ACTIONS', None)
+                with self.assertRaises(publisher.Denied):
+                    publisher.api('GET', '/repos/o/r/pulls/1')
+                with self.assertRaises(publisher.Denied):
+                    publisher.graphql('query { viewer { login } }', {})
+            finally:
+                os.environ.clear()
+                os.environ.update(old)
+            self.assertEqual(seen_followups, [])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_unicode_digits_and_bad_api_paths_are_rejected(self):
+        for env_override in (
+            {'CLAUDE_GUARD_NUMBER': '\u0661\u0662'},
+            {'CLAUDE_GUARD_NUMBER': '0'},
+            {'CLAUDE_GUARD_COMMENT_ID': '\u0669\u0669'},
+            {'CLAUDE_GUARD_REPOSITORY': 'o/r/extra'},
+            {'CLAUDE_GUARD_REPOSITORY': 'a' * 101 + '/r'},
+        ):
+            res = self.run_script('preflight', **env_override)
+            self.assertEqual(res.returncode, 1, env_override)
+
+        old = dict(os.environ)
+        try:
+            os.environ.update({'CLAUDE_GUARD_TOKEN': 'x', 'GITHUB_API_URL': 'https://api.github.com'})
+            for bad_path in ('repos/o/r', '/repos/o/../x', '/repos/o/r\nX-Inject: 1', 'https://evil.example/x'):
+                with self.assertRaises(publisher.Denied):
+                    publisher.api('GET', bad_path)
+        finally:
+            os.environ.clear()
+            os.environ.update(old)
 
 
 def yaml_dump(node):

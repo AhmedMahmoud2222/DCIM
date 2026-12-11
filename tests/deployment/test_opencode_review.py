@@ -853,5 +853,90 @@ class GateReviewModeTests(unittest.TestCase):
         self.assertIn('authorized=false', run({'number': 5}))
 
 
+class ReviewSecurityHardeningTests(unittest.TestCase):
+    """Wave 1 Package 2 (WP-A2 + WP-A4): ReDoS elimination, bounded reads, and identifier validation."""
+
+    def test_unclosed_json_fences_parse_in_linear_time_without_redos(self):
+        unclosed = '```json\n' * 20_000 + '{"verdict": "no_blocking_findings", "findings": []}'
+        with self.assertRaises(review.ReviewError):
+            review.parse_review(unclosed)
+        closed_tail = '```json\n' * 20_000 + '{"verdict": "no_blocking_findings", "findings": []}\n```'
+        parsed = review.parse_review(closed_tail)
+        self.assertEqual(parsed['verdict'], 'NO_BLOCKING_FINDINGS')
+
+        repeated_closers = '```json\n{' + 'x```' * 20_000
+        with self.assertRaises(review.ReviewError):
+            review.parse_review(repeated_closers)
+
+    def test_fence_scanner_matches_multi_block_intervening_and_array_parity(self):
+        valid_last = (
+            '```json\n{"verdict": "blocking_findings", "findings": []}\n```\n'
+            '```json\n[1, 2, 3]\n```\n'
+            '```json\n{"verdict": "no_blocking_findings", "findings": []}\n```'
+        )
+        self.assertEqual(review.parse_review(valid_last)['verdict'], 'NO_BLOCKING_FINDINGS')
+
+        intervening = (
+            '```json\n{"verdict": "no_blocking_findings", "findings": [], "note": "```"}\n```'
+        )
+        self.assertEqual(review.parse_review(intervening)['verdict'], 'NO_BLOCKING_FINDINGS')
+
+        nested_opener = '```json\n```json\n{"verdict": "no_blocking_findings", "findings": []}\n```'
+        self.assertEqual(review.parse_review(nested_opener)['verdict'], 'NO_BLOCKING_FINDINGS')
+
+        oversized = 'x' * (review.MAX_REVIEW_TEXT_BYTES + 1)
+        with self.assertRaises(review.ReviewError):
+            review.parse_review(oversized)
+
+    def test_publish_main_rejects_oversized_review_file_before_decode(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            reg = Path(tmp) / 'reg.json'
+            reg.write_text(json.dumps(enabled_registry()))
+            out_dir = Path(tmp) / 'out'
+            out_dir.mkdir()
+            # Invalid UTF-8 bytes beyond MAX_REVIEW_TEXT_BYTES must fail on size before decode.
+            (out_dir / 'review-text.txt').write_bytes(b'\xff' * (review.MAX_REVIEW_TEXT_BYTES + 16))
+            old = dict(os.environ)
+            try:
+                os.environ.update({
+                    'GITHUB_REPOSITORY': 'AhmedMahmoud2222/DCIM',
+                    'TARGET_NUMBER': '50',
+                    'AUTHORIZED_SHA': SHA,
+                    'BASE_SHA': NEWSHA,
+                    'GH_PUBLISH_TOKEN': 'tok',
+                    'EXPECT_BOT_LOGIN': BOT,
+                    'REVIEWER_MODEL': M['minimax-m3.1-flash'],
+                    'REVIEWER_SESSION': 'ses_review1234',
+                    'RUN_URL': 'https://github.com/AhmedMahmoud2222/DCIM/actions/runs/1',
+                })
+                with self.assertRaises(review.ReviewError) as ctx:
+                    review.publish_main(['opencode_review.py', 'publish', str(reg), str(out_dir)])
+                self.assertIn('maximum allowed size', str(ctx.exception))
+            finally:
+                os.environ.clear()
+                os.environ.update(old)
+
+    def test_repo_number_and_gh_api_path_validation(self):
+        for bad_repo, bad_num in (
+            ('owner/repo/../../x', '50'),
+            ('-flag/repo', '50'),
+            ('owner/repo', '\u0665\u0660'),
+            ('owner/repo', '0'),
+            ('owner/repo', '50/reviews'),
+        ):
+            with self.assertRaises(review.ReviewError):
+                review.validate_repo_and_number(bad_repo, bad_num)
+
+        for bad_path in ('--method', 'repos/o/r/../../x', 'repos/o/r/pulls/1\n', 'https://evil.example/x'):
+            with self.assertRaises(review.ReviewError):
+                review.gh_json(bad_path)
+
+        with mock.patch.object(review.subprocess, 'run') as run_mock:
+            run_mock.return_value = mock.Mock(stdout='{}')
+            review.gh_json('repos/AhmedMahmoud2222/DCIM/pulls/50')
+            cmd = run_mock.call_args[0][0]
+            self.assertEqual(cmd, ['gh', 'api', '--', 'repos/AhmedMahmoud2222/DCIM/pulls/50'])
+
+
 if __name__ == '__main__':
     unittest.main()
