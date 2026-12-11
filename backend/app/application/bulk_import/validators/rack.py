@@ -9,7 +9,9 @@ from app.application.bulk_import.resolvers import (
     RowRejected,
     cell_str,
     optional_int,
+    optional_str_bounded,
     require_str,
+    require_str_bounded,
     resolve_managed_asset_by_tag,
     resolve_rack_model_revision,
     resolve_room,
@@ -26,7 +28,7 @@ async def validate_row(
     warnings: list[dict] = []
 
     try:
-        asset_tag = require_str(raw.get("asset_tag"), "asset_tag")
+        asset_tag = require_str_bounded(raw.get("asset_tag"), "asset_tag", max_length=64)
     except RowRejected as exc:
         return RowValidationResult(status="invalid", action=None, errors=[error(exc.field, exc.message)])
 
@@ -35,9 +37,20 @@ async def validate_row(
     else:
         batch_state.seen_asset_tags.add(asset_tag)
 
-    for field_name in ("rack_name", "manufacturer", "model_name", "site_code", "building_code", "room_code"):
+    try:
+        require_str_bounded(raw.get("rack_name"), "rack_name", max_length=128)
+    except RowRejected as exc:
+        errors.append(error(exc.field, exc.message))
+
+    for field_name in ("manufacturer", "model_name", "site_code", "building_code", "room_code"):
         try:
             require_str(raw.get(field_name), field_name)
+        except RowRejected as exc:
+            errors.append(error(exc.field, exc.message))
+
+    for field_name, max_len in (("owner", 128), ("notes", 2000)):
+        try:
+            optional_str_bounded(raw.get(field_name), field_name, max_length=max_len)
         except RowRejected as exc:
             errors.append(error(exc.field, exc.message))
 

@@ -6,7 +6,11 @@ the database and never auto-creates a legacy `RackModel`/`EquipmentModel`/
 `*_model_revision` row — only looks them up, per the plan's explicit "never auto-create"
 requirement for rack/equipment import."""
 
+import ipaddress
+import math
+import re
 import uuid
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -15,6 +19,12 @@ from app.domain.catalog.models import EquipmentModel, EquipmentModelRevision, Ra
 from app.domain.identity.models import ManagedAsset
 from app.domain.location.models import Building, Floor, Room, Site
 from app.domain.physical.models import Rack
+
+INT4_MIN = -(2**31)
+INT4_MAX = 2**31 - 1
+_MAX_INT_TEXT_LEN = 32
+_MAX_NUMERIC_TEXT_LEN = 64
+_INT_TEXT_RE = re.compile(r"^[+-]?\d+(?:\.0+)?$")
 
 
 class RowRejected(Exception):
@@ -25,6 +35,14 @@ class RowRejected(Exception):
         self.field = field
         self.message = message
         super().__init__(message)
+
+
+def preview_value(value: object, *, limit: int = 80) -> str:
+    """Bounded repr for user-facing RowRejected messages so overlong cells are not echoed verbatim."""
+    text = repr(value)
+    if len(text) <= limit:
+        return text
+    return text[: limit - 3] + "..."
 
 
 def cell_str(value: object) -> str | None:
@@ -41,14 +59,62 @@ def require_str(value: object, field: str) -> str:
     return text
 
 
+def optional_str_bounded(value: object, field: str, *, max_length: int) -> str | None:
+    text = cell_str(value)
+    if text is not None and len(text) > max_length:
+        raise RowRejected(field, f"{field} exceeds the maximum length of {max_length} characters.")
+    return text
+
+
+def require_str_bounded(value: object, field: str, *, max_length: int) -> str:
+    text = require_str(value, field)
+    if len(text) > max_length:
+        raise RowRejected(field, f"{field} exceeds the maximum length of {max_length} characters.")
+    return text
+
+
+def optional_ip_address(value: object, field: str = "ip_address") -> str | None:
+    """Validate a host IPv4 or IPv6 management address (no CIDR prefix or IPv6 zone ID)."""
+    text = cell_str(value)
+    if text is None:
+        return None
+    if len(text) > 64 or "/" in text or "%" in text:
+        raise RowRejected(field, f"{field} must be a valid host IPv4 or IPv6 address (CIDR prefixes are not allowed).")
+    try:
+        parsed = ipaddress.ip_address(text)
+    except ValueError as exc:
+        raise RowRejected(field, f"{field} must be a valid host IPv4 or IPv6 address.") from exc
+    return str(parsed)
+
+
 def optional_int(value: object, field: str) -> int | None:
     if value is None or (isinstance(value, str) and not value.strip()):
         return None
-    try:
-        # xlsx numeric cells surface as float/int/str even for whole numbers.
-        return int(float(value))  # type: ignore[arg-type]
-    except (TypeError, ValueError) as exc:
-        raise RowRejected(field, f"{field} must be a whole number, got {value!r}.") from exc
+    if isinstance(value, bool):
+        raise RowRejected(field, f"{field} must be a whole number, got {preview_value(value)}.")
+    if isinstance(value, int):
+        result = value
+    elif isinstance(value, float):
+        if not math.isfinite(value) or not value.is_integer():
+            raise RowRejected(field, f"{field} must be a whole number, got {preview_value(value)}.")
+        result = int(value)
+    elif isinstance(value, str):
+        stripped = value.strip()
+        if len(stripped) > _MAX_INT_TEXT_LEN or not _INT_TEXT_RE.fullmatch(stripped):
+            raise RowRejected(field, f"{field} must be a whole number, got {preview_value(value)}.")
+        try:
+            dec = Decimal(stripped)
+        except InvalidOperation as exc:
+            raise RowRejected(field, f"{field} must be a whole number, got {preview_value(value)}.") from exc
+        if not dec.is_finite() or dec != dec.to_integral_value():
+            raise RowRejected(field, f"{field} must be a whole number, got {preview_value(value)}.")
+        result = int(dec)
+    else:
+        raise RowRejected(field, f"{field} must be a whole number, got {preview_value(value)}.")
+
+    if not (INT4_MIN <= result <= INT4_MAX):
+        raise RowRejected(field, f"{field} must be between {INT4_MIN} and {INT4_MAX}.")
+    return result
 
 
 def require_int(value: object, field: str) -> int:
@@ -61,10 +127,58 @@ def require_int(value: object, field: str) -> int:
 def optional_float(value: object, field: str) -> float | None:
     if value is None or (isinstance(value, str) and not value.strip()):
         return None
+    if isinstance(value, bool):
+        raise RowRejected(field, f"{field} must be a finite number, got {preview_value(value)}.")
+    if isinstance(value, str) and len(value.strip()) > _MAX_NUMERIC_TEXT_LEN:
+        raise RowRejected(field, f"{field} must be a finite number.")
     try:
-        return float(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError) as exc:
-        raise RowRejected(field, f"{field} must be a number, got {value!r}.") from exc
+        result = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise RowRejected(field, f"{field} must be a finite number, got {preview_value(value)}.") from exc
+    if not math.isfinite(result):
+        raise RowRejected(field, f"{field} must be a finite number, got {preview_value(value)}.")
+    return result
+
+
+def optional_decimal_bounded(
+    value: object,
+    field: str,
+    *,
+    precision: int,
+    scale: int,
+    non_negative: bool = False,
+) -> float | None:
+    """Validate a finite numeric value against PostgreSQL NUMERIC(precision, scale) bounds.
+
+    Rounds to `scale` decimal places before checking integer digits (matching PostgreSQL's
+    NUMERIC rounding-before-overflow semantics, e.g. 9999999.9999 overflows Numeric(10, 3)).
+    """
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    if isinstance(value, bool):
+        raise RowRejected(field, f"{field} must be a finite number, got {preview_value(value)}.")
+    if isinstance(value, float) and not math.isfinite(value):
+        raise RowRejected(field, f"{field} must be a finite number, got {preview_value(value)}.")
+    raw_text = value.strip() if isinstance(value, str) else str(value)
+    if len(raw_text) > _MAX_NUMERIC_TEXT_LEN:
+        raise RowRejected(field, f"{field} exceeds numeric input bounds.")
+    try:
+        dec = Decimal(raw_text)
+    except InvalidOperation as exc:
+        raise RowRejected(field, f"{field} must be a finite number, got {preview_value(value)}.") from exc
+    if not dec.is_finite():
+        raise RowRejected(field, f"{field} must be a finite number, got {preview_value(value)}.")
+    quant = Decimal(10) ** (-scale)
+    try:
+        rounded = dec.quantize(quant, rounding=ROUND_HALF_UP)
+    except InvalidOperation as exc:
+        raise RowRejected(field, f"{field} exceeds numeric column range.") from exc
+    max_abs = Decimal(10) ** (precision - scale)
+    if abs(rounded) >= max_abs:
+        raise RowRejected(field, f"{field} exceeds the allowed numeric({precision}, {scale}) range.")
+    if non_negative and rounded < 0:
+        raise RowRejected(field, f"{field} must be non-negative.")
+    return float(rounded)
 
 
 async def resolve_room(db: AsyncSession, *, site_code: str, building_code: str, floor_level: int, room_code: str) -> Room:
