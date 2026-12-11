@@ -499,8 +499,12 @@ async def test_preview_validation_rejects_bad_inet_overlength_and_numeric_overfl
     assert commit_rack_resp.status_code == 202
     commit_bulk_import_job.run(rack_job["id"])
     rack_final = (await client.get(f"/api/v1/import-jobs/{rack_job['id']}", headers=headers)).json()
-    assert rack_final["status"] == "committed"
+    # The over-length row was rejected at preview, so the job finishes committed_with_errors
+    # (service.py flags any validate-time error row) while that row never reaches commit.
+    assert rack_final["status"] == "committed_with_errors"
     assert rack_final["committed_row_count"] == 1
+    assert rack_final["failed_row_count"] == 0
+    assert rack_final["error_row_count"] == 1
 
     catalog_headers = [
         "manufacturer_name", "category", "model_name", "model_number", "subtype", "description", "tags",
