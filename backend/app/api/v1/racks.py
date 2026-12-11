@@ -41,6 +41,7 @@ from app.application.outbox_service import write_outbox_event
 from app.application.placement_service import (
     PlacementConflict,
     get_current_rack_placement,
+    get_current_rack_placements,
     lock_rack_placement_and_recheck_scope,
     move_rack,
     observe_rack_placement,
@@ -117,8 +118,15 @@ class RackMoveIn(BaseModel):
     boundary_exception_reason: str | None = Field(default=None, max_length=500)
 
 
-async def _serialize_rack(db: AsyncSession, rack: Rack, asset: ManagedAsset) -> RackOut:
-    placement = await get_current_rack_placement(db, rack.id)
+async def _serialize_rack(
+    db: AsyncSession, rack: Rack, asset: ManagedAsset, *, placements: dict | None = None,
+) -> RackOut:
+    """`placements` is a page's preloaded current placements keyed by rack id (see `list_racks`); a rack absent from it
+    has no current placement. Without it, the single rack's placement is read here."""
+    if placements is None:
+        placement = await get_current_rack_placement(db, rack.id)
+    else:
+        placement = placements.get(rack.id)
     return RackOut(
         id=rack.id,
         asset_tag=asset.asset_tag,
@@ -250,7 +258,8 @@ async def list_racks(
             .limit(pagination.limit)
         )
     ).all()
-    items = [await _serialize_rack(db, rack, asset) for rack, asset in rows]
+    placements = await get_current_rack_placements(db, [rack.id for rack, _ in rows])
+    items = [await _serialize_rack(db, rack, asset, placements=placements) for rack, asset in rows]
     return Page(items=items, total=total, limit=pagination.limit, offset=pagination.offset)
 
 

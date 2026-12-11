@@ -52,6 +52,7 @@ from app.application.outbox_service import write_outbox_event
 from app.application.placement_service import (
     PlacementConflict,
     get_current_equipment_placement,
+    get_current_equipment_placements,
     move_equipment,
     retire_equipment_placement,
 )
@@ -351,7 +352,8 @@ async def list_equipment(
         ).where(EquipmentPlacement.rack_id == rack_id)
     total = (await db.execute(count_stmt)).scalar_one()
     rows = (await db.execute(stmt.order_by(Equipment.created_at.desc()).offset(pagination.offset).limit(pagination.limit))).all()
-    placements = [await get_current_equipment_placement(db, equipment.id) for equipment, _ in rows]
+    by_equipment = await get_current_equipment_placements(db, [equipment.id for equipment, _ in rows])
+    placements = [by_equipment.get(equipment.id) for equipment, _ in rows]
     lookup = await _location_lookup(db, [p for p in placements if p is not None])
     items = [
         await _serialize_equipment(
