@@ -83,11 +83,42 @@ describe("EquipmentPage Idempotency-Key (issue #338)", () => {
     notes: null, version: 1, created_at: "2026-01-01T00:00:00Z", placement: null,
   };
 
+
+  // Constraint-aware fake catalog: mirrors UNIQUE(manufacturer, model_name) on equipment_model.
+  type FakeModel = { id: string; manufacturer: string; model_name: string; created_at: string };
+  type FakeRevision = {
+    id: string; equipment_model_id: string; height_u: null; width_mm: null; depth_mm: null; weight_kg: null;
+  };
+  let models: FakeModel[] = [];
+  let revisions: FakeRevision[] = [];
+  function installFakeCatalog() {
+    models = [];
+    revisions = [];
+    vi.mocked(equipmentApi.listEquipmentModels).mockImplementation(async () => mockPage(models) as never);
+    vi.mocked(equipmentApi.listEquipmentModelRevisions).mockImplementation(
+      async (id: string) => mockPage(revisions.filter((r) => r.equipment_model_id === id)) as never,
+    );
+    vi.mocked(equipmentApi.createEquipmentModel).mockImplementation(async (manufacturer: string, model_name: string) => {
+      if (models.some((m) => m.manufacturer === manufacturer && m.model_name === model_name)) {
+        throw new Error("uq_equipment_model_manufacturer_model_name violated");
+      }
+      const m = { id: `model-${models.length + 1}`, manufacturer, model_name, created_at: "" };
+      models.push(m);
+      return m as never;
+    });
+    vi.mocked(equipmentApi.createEquipmentModelRevision).mockImplementation(async (equipment_model_id: string) => {
+      const r = {
+        id: `rev-${revisions.length + 1}`, equipment_model_id, height_u: null, width_mm: null, depth_mm: null, weight_kg: null,
+      };
+      revisions.push(r);
+      return r as never;
+    });
+  }
+
   beforeEach(() => {
     vi.mocked(equipmentApi.listEquipment).mockResolvedValue(mockPage<Equipment>([]));
     vi.mocked(racksApi.listRacks).mockResolvedValue(mockPage<Rack>([]));
-    vi.mocked(equipmentApi.createEquipmentModel).mockResolvedValue({ id: "model-1" } as never);
-    vi.mocked(equipmentApi.createEquipmentModelRevision).mockResolvedValue({ id: "rev-1" } as never);
+    installFakeCatalog();
   });
   afterEach(() => {
     vi.unstubAllGlobals();
@@ -151,5 +182,73 @@ describe("EquipmentPage Idempotency-Key (issue #338)", () => {
     expect(equipmentApi.createEquipmentModel).not.toHaveBeenCalled();
     expect(equipmentApi.createEquipmentModelRevision).not.toHaveBeenCalled();
     expect(equipmentApi.createEquipment).not.toHaveBeenCalled();
+  });
+
+  it("retries an unchanged submission without recreating the model or revision", async () => {
+    const user = userEvent.setup();
+    vi.mocked(equipmentApi.createEquipment)
+      .mockRejectedValueOnce(new Error("Temporary failure."))
+      .mockResolvedValueOnce(created);
+    renderWithProviders(<EquipmentPage />, { user: creator });
+
+    await submit(user);
+    await screen.findByText("Temporary failure.");
+    await user.click(screen.getByRole("button", { name: "Create Equipment" }));
+    await waitFor(() => expect(equipmentApi.createEquipment).toHaveBeenCalledTimes(2));
+    expect(equipmentApi.createEquipmentModel).toHaveBeenCalledTimes(1);
+    expect(equipmentApi.createEquipmentModelRevision).toHaveBeenCalledTimes(1);
+    const calls = vi.mocked(equipmentApi.createEquipment).mock.calls;
+    expect(calls[1][0].model_revision_id).toBe("rev-1");
+    expect(calls[1][1]).toBe(calls[0][1]);
+  });
+
+  it("rotates the key and creates a new model only when the model identity is edited", async () => {
+    const user = userEvent.setup();
+    vi.mocked(equipmentApi.createEquipment).mockRejectedValueOnce(new Error("Temporary failure.")).mockResolvedValueOnce(created);
+    renderWithProviders(<EquipmentPage />, { user: creator });
+
+    await submit(user);
+    await screen.findByText("Temporary failure.");
+    await user.type(screen.getByPlaceholderText("Model name"), "-B");
+    await user.click(screen.getByRole("button", { name: "Create Equipment" }));
+    await waitFor(() => expect(equipmentApi.createEquipment).toHaveBeenCalledTimes(2));
+    const calls = vi.mocked(equipmentApi.createEquipment).mock.calls;
+    expect(calls[1][1]).not.toBe(calls[0][1]);
+    expect(models.map((m) => m.model_name)).toEqual(["X1", "X1-B"]);
+    expect(revisions).toHaveLength(2);
+  });
+
+  it("rotates the key but reuses the existing model and revision after an asset-tag edit", async () => {
+    const user = userEvent.setup();
+    vi.mocked(equipmentApi.createEquipment).mockRejectedValueOnce(new Error("Temporary failure.")).mockResolvedValueOnce(created);
+    renderWithProviders(<EquipmentPage />, { user: creator });
+
+    await submit(user);
+    await screen.findByText("Temporary failure.");
+    await user.type(screen.getByPlaceholderText("Asset tag (e.g. SRV-0142)"), "B");
+    await user.click(screen.getByRole("button", { name: "Create Equipment" }));
+    await waitFor(() => expect(equipmentApi.createEquipment).toHaveBeenCalledTimes(2));
+    const calls = vi.mocked(equipmentApi.createEquipment).mock.calls;
+    expect(calls[1][1]).not.toBe(calls[0][1]);
+    expect(calls[1][0].model_revision_id).toBe(calls[0][0].model_revision_id);
+    expect(models).toHaveLength(1);
+    expect(revisions).toHaveLength(1);
+  });
+
+  it("rotates the key but reuses existing prerequisites after cancel and reopen", async () => {
+    const user = userEvent.setup();
+    vi.mocked(equipmentApi.createEquipment).mockRejectedValueOnce(new Error("Temporary failure.")).mockResolvedValueOnce(created);
+    renderWithProviders(<EquipmentPage />, { user: creator });
+
+    await submit(user);
+    await screen.findByText("Temporary failure.");
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await submit(user);
+    await waitFor(() => expect(equipmentApi.createEquipment).toHaveBeenCalledTimes(2));
+    const calls = vi.mocked(equipmentApi.createEquipment).mock.calls;
+    expect(calls[1][1]).not.toBe(calls[0][1]);
+    expect(calls[1][0].model_revision_id).toBe(calls[0][0].model_revision_id);
+    expect(models).toHaveLength(1);
+    expect(revisions).toHaveLength(1);
   });
 });

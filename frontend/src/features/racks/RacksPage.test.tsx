@@ -78,11 +78,39 @@ describe("RacksPage Idempotency-Key (issue #338)", () => {
     name: "Rack 9", owner: null, notes: null, version: 1, created_at: "2026-01-01T00:00:00Z", placement: null,
   };
 
+
+  // Constraint-aware fake catalog: mirrors UNIQUE(manufacturer, model_name) on rack_model.
+  // Rows persist across attempts within a test, like the real database.
+  type FakeModel = { id: string; manufacturer: string; model_name: string; created_at: string };
+  type FakeRevision = { id: string; rack_model_id: string; height_u: number; width_mm: number; depth_mm: number };
+  let models: FakeModel[] = [];
+  let revisions: FakeRevision[] = [];
+  function installFakeCatalog() {
+    models = [];
+    revisions = [];
+    vi.mocked(api.listRackModels).mockImplementation(async () => mockPage(models) as never);
+    vi.mocked(api.listRackModelRevisions).mockImplementation(
+      async (id: string) => mockPage(revisions.filter((r) => r.rack_model_id === id)) as never,
+    );
+    vi.mocked(api.createRackModel).mockImplementation(async (manufacturer: string, model_name: string) => {
+      if (models.some((m) => m.manufacturer === manufacturer && m.model_name === model_name)) {
+        throw new Error("uq_rack_model_manufacturer_model_name violated");
+      }
+      const m = { id: `model-${models.length + 1}`, manufacturer, model_name, created_at: "" };
+      models.push(m);
+      return m as never;
+    });
+    vi.mocked(api.createRackModelRevision).mockImplementation(async (rack_model_id: string, body) => {
+      const r = { id: `rev-${revisions.length + 1}`, rack_model_id, ...body };
+      revisions.push(r);
+      return r as never;
+    });
+  }
+
   beforeEach(() => {
     vi.mocked(api.listRacks).mockResolvedValue(mockPage<Rack>([]));
     vi.mocked(api.listRooms).mockResolvedValue(mockPage<Room>([]));
-    vi.mocked(api.createRackModel).mockResolvedValue({ id: "model-1" } as never);
-    vi.mocked(api.createRackModelRevision).mockResolvedValue({ id: "rev-1" } as never);
+    installFakeCatalog();
   });
   afterEach(() => {
     vi.unstubAllGlobals();
@@ -147,5 +175,90 @@ describe("RacksPage Idempotency-Key (issue #338)", () => {
     expect(api.createRackModel).not.toHaveBeenCalled();
     expect(api.createRackModelRevision).not.toHaveBeenCalled();
     expect(api.createRack).not.toHaveBeenCalled();
+  });
+
+  it("retries an unchanged submission without recreating the model or revision", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.createRack)
+      .mockRejectedValueOnce(new Error("Temporary failure."))
+      .mockResolvedValueOnce(created);
+    renderWithProviders(<RacksPage />, { user: creator });
+
+    await submit(user);
+    await screen.findByText("Temporary failure.");
+    await user.click(screen.getByRole("button", { name: "Create Rack" }));
+    await waitFor(() => expect(api.createRack).toHaveBeenCalledTimes(2));
+    expect(api.createRackModel).toHaveBeenCalledTimes(1);
+    expect(api.createRackModelRevision).toHaveBeenCalledTimes(1);
+    const calls = vi.mocked(api.createRack).mock.calls;
+    expect(calls[1][0].model_revision_id).toBe("rev-1");
+    expect(calls[1][1]).toBe(calls[0][1]);
+  });
+
+  it("rotates the key but reuses the existing model and revision after a rack-name edit", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.createRack).mockRejectedValueOnce(new Error("Temporary failure.")).mockResolvedValueOnce(created);
+    renderWithProviders(<RacksPage />, { user: creator });
+
+    await submit(user);
+    await screen.findByText("Temporary failure.");
+    await user.type(screen.getByPlaceholderText("Display name"), "-B");
+    await user.click(screen.getByRole("button", { name: "Create Rack" }));
+    await waitFor(() => expect(api.createRack).toHaveBeenCalledTimes(2));
+    const calls = vi.mocked(api.createRack).mock.calls;
+    expect(calls[1][1]).not.toBe(calls[0][1]);
+    expect(calls[1][0].model_revision_id).toBe(calls[0][0].model_revision_id);
+    expect(models).toHaveLength(1);
+    expect(revisions).toHaveLength(1);
+  });
+
+  it("creates a new revision (same model) when only the dimensions are edited", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.createRack).mockRejectedValueOnce(new Error("Temporary failure.")).mockResolvedValueOnce(created);
+    renderWithProviders(<RacksPage />, { user: creator });
+
+    await submit(user);
+    await screen.findByText("Temporary failure.");
+    await user.clear(screen.getByLabelText("Height (U)"));
+    await user.type(screen.getByLabelText("Height (U)"), "24");
+    await user.click(screen.getByRole("button", { name: "Create Rack" }));
+    await waitFor(() => expect(api.createRack).toHaveBeenCalledTimes(2));
+    expect(models).toHaveLength(1);
+    expect(revisions.map((r) => r.height_u)).toEqual([42, 24]);
+    const calls = vi.mocked(api.createRack).mock.calls;
+    expect(calls[1][1]).not.toBe(calls[0][1]);
+    expect(calls[1][0].model_revision_id).toBe("rev-2");
+  });
+
+  it("rotates the key but reuses existing prerequisites after cancel and reopen", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.createRack).mockRejectedValueOnce(new Error("Temporary failure.")).mockResolvedValueOnce(created);
+    renderWithProviders(<RacksPage />, { user: creator });
+
+    await submit(user);
+    await screen.findByText("Temporary failure.");
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await submit(user);
+    await waitFor(() => expect(api.createRack).toHaveBeenCalledTimes(2));
+    const calls = vi.mocked(api.createRack).mock.calls;
+    expect(calls[1][1]).not.toBe(calls[0][1]);
+    expect(calls[1][0].model_revision_id).toBe(calls[0][0].model_revision_id);
+    expect(models).toHaveLength(1);
+    expect(revisions).toHaveLength(1);
+  });
+
+  it("recovers from a create race by re-resolving the model that now exists", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.createRack).mockResolvedValue(created);
+    vi.mocked(api.listRackModels)
+      .mockResolvedValueOnce(mockPage<never>([]) as never)
+      .mockImplementation(async () => mockPage(models) as never);
+    models.push({ id: "model-x", manufacturer: "Acme", model_name: "R1", created_at: "" });
+    renderWithProviders(<RacksPage />, { user: creator });
+
+    await submit(user);
+    await waitFor(() => expect(api.createRack).toHaveBeenCalledTimes(1));
+    expect(models).toHaveLength(1);
+    expect(revisions[0].rack_model_id).toBe("model-x");
   });
 });
