@@ -105,6 +105,23 @@ describe("InstantiatePage Idempotency-Key (issue #338)", () => {
     expect(calls[1][1]).toBe(calls[0][1]);
   });
 
+  it("uses a new key after the payload is edited following a failure", async () => {
+    const user = userEvent.setup();
+    vi.mocked(equipmentApi.instantiateEquipment)
+      .mockRejectedValueOnce(new Error("Temporary failure."))
+      .mockResolvedValueOnce(result);
+    renderPage();
+
+    await fillAndSubmit(user, "SRV-1");
+    await screen.findByText("Temporary failure.");
+    await user.type(screen.getByTestId("instantiate-asset-tag"), "2");
+    await user.click(screen.getByTestId("instantiate-submit"));
+
+    await waitFor(() => expect(equipmentApi.instantiateEquipment).toHaveBeenCalledTimes(2));
+    const calls = vi.mocked(equipmentApi.instantiateEquipment).mock.calls;
+    expect(calls[1][1]).not.toBe(calls[0][1]);
+  });
+
   it("falls back to getRandomValues when crypto.randomUUID is missing", async () => {
     const user = userEvent.setup();
     const realGetRandomValues = globalThis.crypto.getRandomValues.bind(globalThis.crypto);
