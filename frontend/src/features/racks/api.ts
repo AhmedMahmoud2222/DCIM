@@ -5,7 +5,8 @@ export const listRacks = () => apiFetch<Page<Rack>>("/racks?limit=200");
 export const getRack = (id: string) => apiFetch<Rack>(`/racks/${id}`);
 export const getRackElevation = (id: string) => apiFetch<RackElevation>(`/racks/${id}/elevation`);
 export const listRooms = () => apiFetch<Page<Room>>("/rooms?limit=200");
-export const listRackModels = () => apiFetch<Page<RackModel>>("/rack-models?limit=200");
+export const listRackModels = (limit = 200, offset = 0) =>
+  apiFetch<Page<RackModel>>(`/rack-models?limit=${limit}&offset=${offset}`);
 export const listRackModelRevisions = (rackModelId: string) =>
   apiFetch<Page<RackModelRevision>>(`/rack-models/${rackModelId}/revisions?limit=200`);
 

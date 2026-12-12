@@ -261,4 +261,59 @@ describe("RacksPage Idempotency-Key (issue #338)", () => {
     expect(models).toHaveLength(1);
     expect(revisions[0].rack_model_id).toBe("model-x");
   });
+
+  // Paginated, constraint-aware listing: honors limit/offset like the backend list handler.
+  function installPagedModelList() {
+    vi.mocked(api.listRackModels).mockImplementation(async (limit = 200, offset = 0) => (
+      { items: models.slice(offset, offset + limit), total: models.length, limit, offset }
+    ) as never);
+  }
+  function seedModels(count: number, targetIndex: number) {
+    for (let i = 0; i < count; i++) {
+      const target = i === targetIndex;
+      models.push({
+        id: target ? "model-target" : `filler-${i}`,
+        manufacturer: target ? "Acme" : "Filler",
+        model_name: target ? "R1" : `F${i}`,
+        created_at: "",
+      });
+    }
+  }
+
+  it("reuses a model that lives beyond the first catalog page instead of creating a duplicate", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.createRack).mockRejectedValueOnce(new Error("Temporary failure.")).mockResolvedValueOnce(created);
+    seedModels(201, 200);
+    installPagedModelList();
+    renderWithProviders(<RacksPage />, { user: creator });
+
+    await submit(user);
+    await screen.findByText("Temporary failure.");
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await submit(user);
+    await waitFor(() => expect(api.createRack).toHaveBeenCalledTimes(2));
+    expect(api.createRackModel).not.toHaveBeenCalled();
+    expect(models).toHaveLength(201);
+    expect(revisions.every((r) => r.rack_model_id === "model-target")).toBe(true);
+    const calls = vi.mocked(api.createRack).mock.calls;
+    expect(calls[1][1]).not.toBe(calls[0][1]);
+  });
+
+  it("re-resolves across pages after a create conflict on a model beyond the first page", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.createRack).mockResolvedValue(created);
+    seedModels(201, 200);
+    const hidden = models.pop()!; // concurrent creator inserts it after our first lookup
+    installPagedModelList();
+    vi.mocked(api.createRackModel).mockImplementation(async () => {
+      models.push(hidden);
+      throw new Error("unique constraint violated");
+    });
+    renderWithProviders(<RacksPage />, { user: creator });
+
+    await submit(user);
+    await waitFor(() => expect(api.createRack).toHaveBeenCalledTimes(1));
+    expect(api.createRackModel).toHaveBeenCalledTimes(1);
+    expect(revisions[0].rack_model_id).toBe("model-target");
+  });
 });

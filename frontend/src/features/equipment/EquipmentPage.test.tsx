@@ -251,4 +251,59 @@ describe("EquipmentPage Idempotency-Key (issue #338)", () => {
     expect(models).toHaveLength(1);
     expect(revisions).toHaveLength(1);
   });
+
+  // Paginated, constraint-aware listing: honors limit/offset like the backend list handler.
+  function installPagedModelList() {
+    vi.mocked(equipmentApi.listEquipmentModels).mockImplementation(async (limit = 200, offset = 0) => (
+      { items: models.slice(offset, offset + limit), total: models.length, limit, offset }
+    ) as never);
+  }
+  function seedModels(count: number, targetIndex: number) {
+    for (let i = 0; i < count; i++) {
+      const target = i === targetIndex;
+      models.push({
+        id: target ? "model-target" : `filler-${i}`,
+        manufacturer: target ? "Acme" : "Filler",
+        model_name: target ? "X1" : `F${i}`,
+        created_at: "",
+      });
+    }
+  }
+
+  it("reuses a model that lives beyond the first catalog page instead of creating a duplicate", async () => {
+    const user = userEvent.setup();
+    vi.mocked(equipmentApi.createEquipment).mockRejectedValueOnce(new Error("Temporary failure.")).mockResolvedValueOnce(created);
+    seedModels(201, 200);
+    installPagedModelList();
+    renderWithProviders(<EquipmentPage />, { user: creator });
+
+    await submit(user);
+    await screen.findByText("Temporary failure.");
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await submit(user);
+    await waitFor(() => expect(equipmentApi.createEquipment).toHaveBeenCalledTimes(2));
+    expect(equipmentApi.createEquipmentModel).not.toHaveBeenCalled();
+    expect(models).toHaveLength(201);
+    expect(revisions.every((r) => r.equipment_model_id === "model-target")).toBe(true);
+    const calls = vi.mocked(equipmentApi.createEquipment).mock.calls;
+    expect(calls[1][1]).not.toBe(calls[0][1]);
+  });
+
+  it("re-resolves across pages after a create conflict on a model beyond the first page", async () => {
+    const user = userEvent.setup();
+    vi.mocked(equipmentApi.createEquipment).mockResolvedValue(created);
+    seedModels(201, 200);
+    const hidden = models.pop()!; // concurrent creator inserts it after our first lookup
+    installPagedModelList();
+    vi.mocked(equipmentApi.createEquipmentModel).mockImplementation(async () => {
+      models.push(hidden);
+      throw new Error("unique constraint violated");
+    });
+    renderWithProviders(<EquipmentPage />, { user: creator });
+
+    await submit(user);
+    await waitFor(() => expect(equipmentApi.createEquipment).toHaveBeenCalledTimes(1));
+    expect(equipmentApi.createEquipmentModel).toHaveBeenCalledTimes(1);
+    expect(revisions[0].equipment_model_id).toBe("model-target");
+  });
 });
