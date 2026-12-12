@@ -10,6 +10,8 @@ import {
   createEquipmentModel,
   createEquipmentModelRevision,
   listEquipment,
+  listEquipmentModelRevisions,
+  listEquipmentModels,
 } from "@/features/equipment/api";
 import { EquipmentEditPanel } from "@/features/equipment/EquipmentEditPanel";
 import { LifecycleTransitionAction } from "@/features/managed-assets/LifecycleTransitionAction";
@@ -17,6 +19,7 @@ import { useLifecycleNotice } from "@/features/managed-assets/useLifecycleNotice
 import { useLifecycleSettings } from "@/features/managed-assets/useLifecycleSettings";
 import { listRacks } from "@/features/racks/api";
 import { LifecycleStatus } from "@/features/status/StatusBadges";
+import { findOrCreateModel, findOrCreateRevision } from "@/lib/catalogPrerequisites";
 import { resolveSubmissionOperation, SubmissionOperationRef } from "@/lib/submissionOperation";
 
 const EQUIPMENT_PAGE_SIZE = 200;
@@ -68,8 +71,12 @@ export function EquipmentPage() {
         JSON.stringify([assetTag.trim(), hostname.trim(), manufacturer.trim(), modelName.trim()]),
       );
       if (operation.state.revisionId === undefined) {
-        const model = await createEquipmentModel(manufacturer.trim(), modelName.trim());
-        const revision = await createEquipmentModelRevision(model.id);
+        const model = await findOrCreateModel(listEquipmentModels, createEquipmentModel, manufacturer.trim(), modelName.trim());
+        const revision = await findOrCreateRevision(
+          () => listEquipmentModelRevisions(model.id),
+          (r) => r.height_u === null && r.width_mm === null && r.depth_mm === null && r.weight_kg === null,
+          () => createEquipmentModelRevision(model.id),
+        );
         operation.state.revisionId = revision.id;
       }
       return createEquipment(

@@ -9,8 +9,17 @@ import { useHasPermission } from "@/features/auth/useAuthorization";
 import { BulkImportPanel } from "@/features/bulk-import/BulkImportPanel";
 import { LifecycleTransitionAction } from "@/features/managed-assets/LifecycleTransitionAction";
 import { useLifecycleNotice } from "@/features/managed-assets/useLifecycleNotice";
-import { createRack, createRackModel, createRackModelRevision, listRacks, listRooms } from "@/features/racks/api";
+import {
+  createRack,
+  createRackModel,
+  createRackModelRevision,
+  listRackModelRevisions,
+  listRackModels,
+  listRacks,
+  listRooms,
+} from "@/features/racks/api";
 import { LifecycleStatus } from "@/features/status/StatusBadges";
+import { findOrCreateModel, findOrCreateRevision } from "@/lib/catalogPrerequisites";
 import { resolveSubmissionOperation, SubmissionOperationRef } from "@/lib/submissionOperation";
 
 export function RacksPage() {
@@ -41,12 +50,15 @@ export function RacksPage() {
         JSON.stringify([assetTag.trim(), name.trim(), roomId, manufacturer.trim(), modelName.trim(), heightU, widthMm, depthMm]),
       );
       if (operation.state.revisionId === undefined) {
-        const model = await createRackModel(manufacturer.trim(), modelName.trim());
-        const revision = await createRackModelRevision(model.id, {
-          height_u: Number(heightU),
-          width_mm: Number(widthMm),
-          depth_mm: Number(depthMm),
-        });
+        const height = Number(heightU);
+        const width = Number(widthMm);
+        const depth = Number(depthMm);
+        const model = await findOrCreateModel(listRackModels, createRackModel, manufacturer.trim(), modelName.trim());
+        const revision = await findOrCreateRevision(
+          () => listRackModelRevisions(model.id),
+          (r) => r.height_u === height && r.width_mm === width && r.depth_mm === depth,
+          () => createRackModelRevision(model.id, { height_u: height, width_mm: width, depth_mm: depth }),
+        );
         operation.state.revisionId = revision.id;
       }
       return createRack(
