@@ -148,4 +148,53 @@ describe("RacksPage Idempotency-Key (issue #338)", () => {
     expect(api.createRackModelRevision).not.toHaveBeenCalled();
     expect(api.createRack).not.toHaveBeenCalled();
   });
+
+  it("retries an unchanged submission without recreating the model or revision", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.createRack)
+      .mockRejectedValueOnce(new Error("Temporary failure."))
+      .mockResolvedValueOnce(created);
+    renderWithProviders(<RacksPage />, { user: creator });
+
+    await submit(user);
+    await screen.findByText("Temporary failure.");
+    await user.click(screen.getByRole("button", { name: "Create Rack" }));
+    await waitFor(() => expect(api.createRack).toHaveBeenCalledTimes(2));
+    expect(api.createRackModel).toHaveBeenCalledTimes(1);
+    expect(api.createRackModelRevision).toHaveBeenCalledTimes(1);
+    const calls = vi.mocked(api.createRack).mock.calls;
+    expect(calls[1][0].model_revision_id).toBe("rev-1");
+    expect(calls[1][1]).toBe(calls[0][1]);
+  });
+
+  it("starts a new operation (new key, new model) after the payload is edited", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.createRack).mockRejectedValueOnce(new Error("Temporary failure.")).mockResolvedValueOnce(created);
+    renderWithProviders(<RacksPage />, { user: creator });
+
+    await submit(user);
+    await screen.findByText("Temporary failure.");
+    await user.type(screen.getByPlaceholderText("Display name"), "-B");
+    await user.click(screen.getByRole("button", { name: "Create Rack" }));
+    await waitFor(() => expect(api.createRack).toHaveBeenCalledTimes(2));
+    const calls = vi.mocked(api.createRack).mock.calls;
+    expect(calls[1][1]).not.toBe(calls[0][1]);
+    expect(api.createRackModel).toHaveBeenCalledTimes(2);
+    expect(api.createRackModelRevision).toHaveBeenCalledTimes(2);
+  });
+
+  it("starts a new operation after the form is cancelled and reopened", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.createRack).mockRejectedValueOnce(new Error("Temporary failure.")).mockResolvedValueOnce(created);
+    renderWithProviders(<RacksPage />, { user: creator });
+
+    await submit(user);
+    await screen.findByText("Temporary failure.");
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await submit(user);
+    await waitFor(() => expect(api.createRack).toHaveBeenCalledTimes(2));
+    const calls = vi.mocked(api.createRack).mock.calls;
+    expect(calls[1][1]).not.toBe(calls[0][1]);
+    expect(api.createRackModel).toHaveBeenCalledTimes(2);
+  });
 });

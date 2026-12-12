@@ -17,7 +17,7 @@ import { useLifecycleNotice } from "@/features/managed-assets/useLifecycleNotice
 import { useLifecycleSettings } from "@/features/managed-assets/useLifecycleSettings";
 import { listRacks } from "@/features/racks/api";
 import { LifecycleStatus } from "@/features/status/StatusBadges";
-import { newIdempotencyKey } from "@/lib/idempotencyKey";
+import { resolveSubmissionOperation, SubmissionOperationRef } from "@/lib/submissionOperation";
 
 const EQUIPMENT_PAGE_SIZE = 200;
 const NO_VALUE = "—";
@@ -59,20 +59,26 @@ export function EquipmentPage() {
     }
   }, [equipmentQuery.data, offset, pageSize]);
 
-  const idempotencyKeyRef = useRef<string | null>(null);
+  const operationRef: SubmissionOperationRef<{ revisionId: string }> = useRef(null);
   const createMutation = useMutation({
     mutationFn: async () => {
-      if (idempotencyKeyRef.current === null) idempotencyKeyRef.current = newIdempotencyKey();
-      const idempotencyKey = idempotencyKeyRef.current;
-      const model = await createEquipmentModel(manufacturer.trim(), modelName.trim());
-      const revision = await createEquipmentModelRevision(model.id);
+      // Key first: with no secure randomness nothing below is sent.
+      const operation = resolveSubmissionOperation(
+        operationRef,
+        JSON.stringify([assetTag.trim(), hostname.trim(), manufacturer.trim(), modelName.trim()]),
+      );
+      if (operation.state.revisionId === undefined) {
+        const model = await createEquipmentModel(manufacturer.trim(), modelName.trim());
+        const revision = await createEquipmentModelRevision(model.id);
+        operation.state.revisionId = revision.id;
+      }
       return createEquipment(
-        { asset_tag: assetTag.trim(), model_revision_id: revision.id, hostname: hostname.trim() || undefined },
-        idempotencyKey,
+        { asset_tag: assetTag.trim(), model_revision_id: operation.state.revisionId, hostname: hostname.trim() || undefined },
+        operation.key,
       );
     },
     onSuccess: () => {
-      idempotencyKeyRef.current = null;
+      operationRef.current = null;
       setAssetTag("");
       setHostname("");
       setShowForm(false);
@@ -113,7 +119,10 @@ export function EquipmentPage() {
             </button>
           )}
           <button
-            onClick={() => setShowForm((v) => !v)}
+            onClick={() => {
+              operationRef.current = null; // cancelling (or reopening) abandons the operation
+              setShowForm((v) => !v);
+            }}
             className="rounded-sm bg-blue-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-blue-500"
           >
             {showForm ? "Cancel" : "New Equipment"}

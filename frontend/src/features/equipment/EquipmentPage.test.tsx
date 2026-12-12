@@ -152,4 +152,53 @@ describe("EquipmentPage Idempotency-Key (issue #338)", () => {
     expect(equipmentApi.createEquipmentModelRevision).not.toHaveBeenCalled();
     expect(equipmentApi.createEquipment).not.toHaveBeenCalled();
   });
+
+  it("retries an unchanged submission without recreating the model or revision", async () => {
+    const user = userEvent.setup();
+    vi.mocked(equipmentApi.createEquipment)
+      .mockRejectedValueOnce(new Error("Temporary failure."))
+      .mockResolvedValueOnce(created);
+    renderWithProviders(<EquipmentPage />, { user: creator });
+
+    await submit(user);
+    await screen.findByText("Temporary failure.");
+    await user.click(screen.getByRole("button", { name: "Create Equipment" }));
+    await waitFor(() => expect(equipmentApi.createEquipment).toHaveBeenCalledTimes(2));
+    expect(equipmentApi.createEquipmentModel).toHaveBeenCalledTimes(1);
+    expect(equipmentApi.createEquipmentModelRevision).toHaveBeenCalledTimes(1);
+    const calls = vi.mocked(equipmentApi.createEquipment).mock.calls;
+    expect(calls[1][0].model_revision_id).toBe("rev-1");
+    expect(calls[1][1]).toBe(calls[0][1]);
+  });
+
+  it("starts a new operation (new key, new model) after the payload is edited", async () => {
+    const user = userEvent.setup();
+    vi.mocked(equipmentApi.createEquipment).mockRejectedValueOnce(new Error("Temporary failure.")).mockResolvedValueOnce(created);
+    renderWithProviders(<EquipmentPage />, { user: creator });
+
+    await submit(user);
+    await screen.findByText("Temporary failure.");
+    await user.type(screen.getByPlaceholderText("Model name"), "-B");
+    await user.click(screen.getByRole("button", { name: "Create Equipment" }));
+    await waitFor(() => expect(equipmentApi.createEquipment).toHaveBeenCalledTimes(2));
+    const calls = vi.mocked(equipmentApi.createEquipment).mock.calls;
+    expect(calls[1][1]).not.toBe(calls[0][1]);
+    expect(equipmentApi.createEquipmentModel).toHaveBeenCalledTimes(2);
+    expect(equipmentApi.createEquipmentModelRevision).toHaveBeenCalledTimes(2);
+  });
+
+  it("starts a new operation after the form is cancelled and reopened", async () => {
+    const user = userEvent.setup();
+    vi.mocked(equipmentApi.createEquipment).mockRejectedValueOnce(new Error("Temporary failure.")).mockResolvedValueOnce(created);
+    renderWithProviders(<EquipmentPage />, { user: creator });
+
+    await submit(user);
+    await screen.findByText("Temporary failure.");
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await submit(user);
+    await waitFor(() => expect(equipmentApi.createEquipment).toHaveBeenCalledTimes(2));
+    const calls = vi.mocked(equipmentApi.createEquipment).mock.calls;
+    expect(calls[1][1]).not.toBe(calls[0][1]);
+    expect(equipmentApi.createEquipmentModel).toHaveBeenCalledTimes(2);
+  });
 });

@@ -11,7 +11,7 @@ import { LifecycleTransitionAction } from "@/features/managed-assets/LifecycleTr
 import { useLifecycleNotice } from "@/features/managed-assets/useLifecycleNotice";
 import { createRack, createRackModel, createRackModelRevision, listRacks, listRooms } from "@/features/racks/api";
 import { LifecycleStatus } from "@/features/status/StatusBadges";
-import { newIdempotencyKey } from "@/lib/idempotencyKey";
+import { resolveSubmissionOperation, SubmissionOperationRef } from "@/lib/submissionOperation";
 
 export function RacksPage() {
   const queryClient = useQueryClient();
@@ -32,29 +32,35 @@ export function RacksPage() {
   const [widthMm, setWidthMm] = useState("600");
   const [depthMm, setDepthMm] = useState("1000");
 
-  const idempotencyKeyRef = useRef<string | null>(null);
+  const operationRef: SubmissionOperationRef<{ revisionId: string }> = useRef(null);
   const createMutation = useMutation({
     mutationFn: async () => {
-      if (idempotencyKeyRef.current === null) idempotencyKeyRef.current = newIdempotencyKey();
-      const idempotencyKey = idempotencyKeyRef.current;
-      const model = await createRackModel(manufacturer.trim(), modelName.trim());
-      const revision = await createRackModelRevision(model.id, {
-        height_u: Number(heightU),
-        width_mm: Number(widthMm),
-        depth_mm: Number(depthMm),
-      });
+      // Key first: with no secure randomness nothing below is sent.
+      const operation = resolveSubmissionOperation(
+        operationRef,
+        JSON.stringify([assetTag.trim(), name.trim(), roomId, manufacturer.trim(), modelName.trim(), heightU, widthMm, depthMm]),
+      );
+      if (operation.state.revisionId === undefined) {
+        const model = await createRackModel(manufacturer.trim(), modelName.trim());
+        const revision = await createRackModelRevision(model.id, {
+          height_u: Number(heightU),
+          width_mm: Number(widthMm),
+          depth_mm: Number(depthMm),
+        });
+        operation.state.revisionId = revision.id;
+      }
       return createRack(
         {
           asset_tag: assetTag.trim(),
-          model_revision_id: revision.id,
+          model_revision_id: operation.state.revisionId,
           name: name.trim(),
           room_id: roomId || undefined,
         },
-        idempotencyKey,
+        operation.key,
       );
     },
     onSuccess: () => {
-      idempotencyKeyRef.current = null;
+      operationRef.current = null;
       setAssetTag("");
       setName("");
       setShowForm(false);
@@ -82,7 +88,10 @@ export function RacksPage() {
               </button>
             )}
             <button
-              onClick={() => setShowForm((v) => !v)}
+              onClick={() => {
+                operationRef.current = null; // cancelling (or reopening) abandons the operation
+                setShowForm((v) => !v);
+              }}
               className="rounded-sm bg-blue-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-blue-500"
             >
               {showForm ? "Cancel" : "New Rack"}
