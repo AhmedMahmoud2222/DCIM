@@ -26,7 +26,10 @@ KEYS = {
 }
 DENY_COMPONENTS = {'.git', '.claude', '.husky'}
 DENY_ROOT_FILES = {'.mcp.json', '.claude.json', '.npmrc', 'bunfig.toml', '.ripgreprc', '.gitmodules'}
-DENY_WRITE_NAMES = {'claude.md', 'claude.local.md'}
+# Agent instruction/configuration the Claude agent may read but must never write through the
+# file-tool boundary. Kept consistent with PROTECTED_NAMES in claude_publish.py (root and nested
+# paths, all case variants, handled via lowercased path parts).
+DENY_WRITE_NAMES = {'claude.md', 'claude.local.md', 'agents.md'}
 
 
 def root_dir() -> Path:
@@ -53,6 +56,9 @@ def inside(path_value: object, root: Path, write: bool, cwd: object = None) -> b
         if not safe_text(cwd) or not os.path.isabs(cwd):
             return False
         path = Path(cwd) / path
+    # Check the requested name too: a symlinked protected file resolves to a differently named target.
+    if write and path.name.lower() in DENY_WRITE_NAMES:
+        return False
     # realpath resolves symlinks in every existing component (writes may create the leaf).
     real = Path(os.path.realpath(path))
     try:

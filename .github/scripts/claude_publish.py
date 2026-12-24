@@ -51,7 +51,9 @@ CONFIG_COMPONENTS = {'.git', '.claude', '.husky'}
 CONFIG_ROOT_FILES = {'.mcp.json', '.claude.json', '.gitmodules', '.ripgreprc', 'bunfig.toml', '.npmrc',
                      'claude.local.md'}
 # Never published even though Claude may read them: workflows, scripts and agent instructions.
-PROTECTED_NAMES = {'claude.md', 'claude.local.md'}
+# AGENTS.md (root and nested, all case variants) is agent instruction/configuration that the
+# Claude agent must never be able to inject or rewrite through the publish flow.
+PROTECTED_NAMES = {'claude.md', 'claude.local.md', 'agents.md'}
 
 
 class Denied(Exception):
@@ -279,12 +281,18 @@ def mode_prepare() -> int:
             snapshot[path] = [mode, sha]
     with open(runner_path('CLAUDE_PUBLISH_SNAPSHOT', 'claude-snapshot.json'), 'w', encoding='utf-8') as handle:
         json.dump(snapshot, handle)
-    removed = 0
+    # Record exactly which executable-config files preparation removes from the checkout. The
+    # collect stage excuses only these recorded, intentionally-removed deletions; it never
+    # blanket-excuses every path matching is_executable_config, so agent-initiated changes after
+    # preparation cannot exploit the deletion exception.
+    removed = []
     for path in snapshot:
         if is_executable_config(path) and os.path.lexists(os.path.join(root, path)):
             os.remove(os.path.join(root, path))
-            removed += 1
-    print(f'claude publish: prepared {len(snapshot)} tracked paths; removed {removed} executable config files')
+            removed.append(path)
+    with open(runner_path('CLAUDE_PUBLISH_REMOVED', 'claude-removed.json'), 'w', encoding='utf-8') as handle:
+        json.dump({'removed': sorted(removed)}, handle)
+    print(f'claude publish: prepared {len(snapshot)} tracked paths; removed {len(removed)} executable config files')
     return 0
 
 
@@ -300,7 +308,13 @@ def mode_collect() -> int:
     with open(runner_path('CLAUDE_PUBLISH_SNAPSHOT', 'claude-snapshot.json'), encoding='utf-8') as handle:
         snapshot = json.load(handle)
     seen: set[str] = set()
-    changes, total, skipped = [], 0, 0
+    changes, total = [], 0
+    # Only executable-config files that prepare actually removed are sanctioned deletions.
+    sanctioned: set[str] = set()
+    removed_path = runner_path('CLAUDE_PUBLISH_REMOVED', 'claude-removed.json')
+    if os.path.exists(removed_path):
+        with open(removed_path, encoding='utf-8') as handle:
+            sanctioned = set(json.load(handle).get('removed', []))
     for current, dirs, files in os.walk(root):
         dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
         for name in sorted(files + [d for d in dirs if os.path.islink(os.path.join(current, d))]):
@@ -309,8 +323,10 @@ def mode_collect() -> int:
             seen.add(rel)
             info = os.lstat(full)
             if os.path.islink(full):
+                # A symlink at a protected path is a traversal vector: reject it whether it is new,
+                # changed or pre-existing. It is never published.
                 if is_protected(rel):
-                    continue
+                    raise Denied(f'protected path cannot be a symlink: {rel}')
                 if snapshot.get(rel) != ['120000', blob_sha(os.readlink(full).encode())]:
                     raise Denied(f'symlink added or changed: {rel}')
                 continue
@@ -322,18 +338,28 @@ def mode_collect() -> int:
                 data = handle.read()
             mode = '100755' if info.st_mode & 0o100 else '100644'
             if snapshot.get(rel) == [mode, blob_sha(data)]:
-                continue
+                continue  # unchanged: not a change
             if is_protected(rel):
-                skipped += 1
-                continue
+                # Protected changes are never silently dropped: fail the whole collection so the
+                # publisher job never runs and no manifest containing them can be produced.
+                raise Denied(f'change touches a protected path: {rel}')
             total += len(data)
             changes.append({'op': 'upsert', 'path': rel, 'mode': mode,
                             'content_b64': base64.b64encode(data).decode()})
     for rel, (mode, _sha) in sorted(snapshot.items()):
-        if rel in seen or is_protected(rel) or mode == '160000':
+        if rel in seen or mode == '160000':
             continue
         if SKIP_DIRS & set(rel.split('/')):
             continue  # the walk never enters these directories, so absence proves nothing about deletion
+        if is_protected(rel):
+            # The prepare stage sanitizes executable configuration out of the checkout; only those
+            # deletions that prepare recorded as intentionally removed are sanctioned and never
+            # published. Every other protected deletion (AGENTS.md, workflows, ...) or any
+            # executable-config deletion that prepare did not record is hostile: reject the whole
+            # operation so no manifest can be produced.
+            if rel in sanctioned and is_executable_config(rel):
+                continue
+            raise Denied(f'protected path deleted: {rel}')
         if mode not in FILE_MODES:
             raise Denied(f'symlink deleted: {rel}')
         changes.append({'op': 'delete', 'path': rel})
@@ -346,7 +372,7 @@ def mode_collect() -> int:
     with open(out, 'w', encoding='utf-8') as handle:
         json.dump(manifest, handle)
     emit_output('has_changes', 'true' if changes else 'false')
-    print(f'claude publish: {len(changes)} publishable changes; {skipped} protected-path edits dropped')
+    print(f'claude publish: {len(changes)} publishable changes')
     return 0
 
 

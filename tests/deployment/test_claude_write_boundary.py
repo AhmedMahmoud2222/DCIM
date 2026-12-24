@@ -166,7 +166,9 @@ class ManifestValidationTests(unittest.TestCase):
         for path in ('.github/workflows/claude-agent.yml', '.github/scripts/claude_gate.py', '.GitHub/workflows/x.yml',
                      '.claude/settings.json', 'sub/.claude/settings.json', '.mcp.json', '.claude.json',
                      '.gitmodules', '.ripgreprc', 'bunfig.toml', '.npmrc', '.husky/pre-commit', 'CLAUDE.md',
-                     'docs/CLAUDE.md', 'claude.local.md', '.git/config', 'a/.git/hooks/x'):
+                     'docs/CLAUDE.md', 'claude.local.md', '.git/config', 'a/.git/hooks/x',
+                     'AGENTS.md', 'docs/AGENTS.md', 'nested/Agents.MD', 'AGENTS.MD',
+                     'sub/AGENTS.md'):
             self.denied(manifest([upsert(path)]))
             self.denied(manifest([{'op': 'delete', 'path': path}]))
 
@@ -319,11 +321,6 @@ class CollectTests(ProcessCase):
         self.write('a.txt', 'changed\n')
         self.write('new/dir/n.txt', 'new\n')
         (self.pr_dir / 'old.txt').unlink()
-        self.write('.github/workflows/x.yml', 'evil\n')          # protected: dropped
-        self.write('.claude/settings.json', '{"hooks": {}}\n')   # executable config: dropped
-        self.write('bunfig.toml', 'preload = ["evil.js"]\n')     # executable config: dropped
-        self.write('CLAUDE.md', 'injected instructions\n')       # protected: dropped
-        self.write('sub/CLAUDE.md', 'injected\n')                # protected: dropped
         self.write('__pycache__/x.pyc', 'junk')                  # ignored scratch
         result = self.run_script('collect', **self.collect_env())
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -334,6 +331,89 @@ class CollectTests(ProcessCase):
         self.assertIn('has_changes=true', (self.dir / 'output').read_text())
         # Whatever collect emits must also pass the publisher's independent validation.
         publisher.validate_manifest(doc, {**TARGET, 'authorized_sha': self.head})
+
+    def test_collect_rejects_any_protected_change_instead_of_dropping_it(self):
+        # A single protected change must fail the whole collection; no manifest may be produced.
+        self.assertEqual(self.run_script('prepare', **self.collect_env()).returncode, 0)
+        self.write('a.txt', 'changed\n')
+        self.write('AGENTS.md', 'injected policy\n')             # protected: must reject
+        result = self.run_script('collect', **self.collect_env())
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertFalse((self.dir / 'changes.json').exists(), 'no manifest on rejected collection')
+
+    def test_collect_rejects_agents_md_case_variants(self):
+        for variant in ('AGENTS.md', 'agents.md', 'Agents.MD', 'sub/AGENTS.md', 'nested/Agents.md'):
+            with self.subTest(variant=variant):
+                self.assertEqual(self.run_script('prepare', **self.collect_env()).returncode, 0)
+                self.write(variant, 'injected instructions\n')
+                result = self.run_script('collect', **self.collect_env())
+                self.assertEqual(result.returncode, 1, f'{variant}: {result.stderr}')
+                self.assertFalse((self.dir / 'changes.json').exists())
+
+    def test_collect_rejects_protected_symlink(self):
+        self.assertEqual(self.run_script('prepare', **self.collect_env()).returncode, 0)
+        try:
+            os.symlink('x', self.pr_dir / 'AGENTS.md')
+        except (OSError, NotImplementedError):
+            self.skipTest('symlinks unavailable on this platform')
+        self.assertEqual(self.run_script('collect', **self.collect_env()).returncode, 1)
+        self.assertFalse((self.dir / 'changes.json').exists())
+
+    def test_collect_rejects_protected_deletion(self):
+        self.assertEqual(self.run_script('prepare', **self.collect_env()).returncode, 0)
+        (self.pr_dir / 'CLAUDE.md').unlink()                     # protected deletion
+        self.assertEqual(self.run_script('collect', **self.collect_env()).returncode, 1)
+        self.assertFalse((self.dir / 'changes.json').exists())
+
+    def test_collect_preserves_prepare_stage_deletion_exception(self):
+        # prepare sanitizes executable configuration out of the checkout; those sanctioned
+        # deletions must not be rejected as protected changes, and must never be published.
+        self.assertEqual(self.run_script('prepare', **self.collect_env()).returncode, 0)
+        self.write('a.txt', 'changed\n')
+        result = self.run_script('collect', **self.collect_env())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        doc = json.loads((self.dir / 'changes.json').read_text())
+        self.assertEqual([(c['op'], c['path']) for c in doc['changes']], [('upsert', 'a.txt')])
+        self.assertNotIn('.claude/settings.json', [c['path'] for c in doc['changes']])
+        self.assertNotIn('bunfig.toml', [c['path'] for c in doc['changes']])
+        # The sanctioned deletions pass the publisher's independent validation too.
+        publisher.validate_manifest(doc, {**TARGET, 'authorized_sha': self.head})
+
+    def test_prepare_records_exactly_the_removed_executable_config_files(self):
+        # Preparation records exactly which executable-config files it intentionally removes so
+        # collect can excuse only those recorded deletions - never every path matching
+        # is_executable_config. Protected non-executable-config files are never recorded.
+        result = self.run_script('prepare', **self.collect_env())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        doc = json.loads((self.dir / 'claude-removed.json').read_text())
+        removed = set(doc.get('removed', []))
+        for rel in ('.claude/settings.json', 'bunfig.toml', '.mcp.json'):
+            self.assertIn(rel, removed, f'{rel} should be recorded as removed by prepare')
+        for rel in ('CLAUDE.md', '.github/workflows/x.yml'):
+            self.assertNotIn(rel, removed, f'{rel} must not be recorded as removable')
+
+    def test_collect_rejects_mixed_valid_and_protected_deletion(self):
+        # A valid change alongside a protected non-executable-config deletion rejects the whole
+        # operation: no manifest may be produced, so no write can occur.
+        self.assertEqual(self.run_script('prepare', **self.collect_env()).returncode, 0)
+        self.write('a.txt', 'changed\n')
+        (self.pr_dir / 'CLAUDE.md').unlink()   # protected deletion, not executable config
+        result = self.run_script('collect', **self.collect_env())
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertFalse((self.dir / 'changes.json').exists(), 'no manifest on rejected collection')
+
+    def test_collect_rejects_executable_config_deletion_not_recorded_by_prepare(self):
+        # An executable-config file that is tracked but already absent before prepare runs is not
+        # recorded as a sanctioned removal; collect must reject its deletion rather than excuse it
+        # merely because it matches is_executable_config.
+        (self.pr_dir / '.claude/settings.json').unlink()   # tracked, absent before prepare runs
+        self.assertEqual(self.run_script('prepare', **self.collect_env()).returncode, 0)
+        removed = set(json.loads((self.dir / 'claude-removed.json').read_text()).get('removed', []))
+        self.assertNotIn('.claude/settings.json', removed)
+        self.write('a.txt', 'changed\n')
+        result = self.run_script('collect', **self.collect_env())
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertFalse((self.dir / 'changes.json').exists(), 'no manifest on rejected collection')
 
     def test_tracked_files_in_directories_the_walk_skips_are_never_reported_as_deleted(self):
         for rel in ('frontend/node_modules/vendored/index.js', 'pkg/__pycache__/x.pyc', 'a/.pytest_cache/v/cache'):
@@ -352,9 +432,14 @@ class CollectTests(ProcessCase):
 
     def test_collect_reports_no_changes(self):
         self.assertEqual(self.run_script('prepare', **self.collect_env()).returncode, 0)
-        self.write('.github/workflows/x.yml', 'evil\n')
+        # No edits at all: nothing to publish.
         self.assertEqual(self.run_script('collect', **self.collect_env()).returncode, 0)
         self.assertIn('has_changes=false', (self.dir / 'output').read_text())
+        # A protected-only edit must fail closed; it is never silently reported as no changes.
+        (self.dir / 'changes.json').unlink()   # clear the empty manifest from the first collect
+        self.write('.github/workflows/x.yml', 'evil\n')
+        self.assertEqual(self.run_script('collect', **self.collect_env()).returncode, 1)
+        self.assertFalse((self.dir / 'changes.json').exists())
 
     def test_collect_fails_closed_on_oversize_and_symlinks(self):
         self.assertEqual(self.run_script('prepare', **self.collect_env()).returncode, 0)
@@ -488,6 +573,19 @@ class PublishTests(ProcessCase):
         (self.dir / 'changes.json').unlink()
         self.assertEqual(self.run_script('publish').returncode, 1)
         self.assertEqual(FakeGitHub.requests, [])
+
+    def test_protected_manifest_causes_no_write(self):
+        # A protected path in the manifest is rejected during validation, before live_check and
+        # before any GraphQL/write request: zero GitHub write operations.
+        self.route()
+        for path in ('AGENTS.md', 'docs/AGENTS.md', 'Agents.md', 'CLAUDE.md',
+                     '.github/workflows/ci.yml', '.claude/settings.json'):
+            with self.subTest(path=path):
+                FakeGitHub.requests = []
+                self.assertEqual(self.publish(doc=manifest([upsert(path)])).returncode, 1,
+                                 f'{path}: expected rejection')
+                self.assertEqual(FakeGitHub.requests, [],
+                                 f'{path}: expected zero write operations, got {FakeGitHub.requests}')
 
     def test_api_errors_and_malformed_environment_fail_closed(self):
         self.route()
