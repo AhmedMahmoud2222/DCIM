@@ -117,7 +117,12 @@ async def list_rack_models(
 ) -> Page:
     total = (await db.execute(select(func.count()).select_from(RackModel))).scalar_one()
     rows = (
-        await db.execute(select(RackModel).order_by(RackModel.manufacturer).offset(pagination.offset).limit(pagination.limit))
+        await db.execute(
+            select(RackModel)
+            .order_by(RackModel.manufacturer, RackModel.model_name, RackModel.id)
+            .offset(pagination.offset)
+            .limit(pagination.limit)
+        )
     ).scalars().all()
     return Page(items=list(rows), total=total, limit=pagination.limit, offset=pagination.offset)
 
@@ -166,7 +171,7 @@ async def list_rack_model_revisions(
     )
     total = (await db.execute(count_stmt)).scalar_one()
     paged_stmt = (
-        stmt.order_by(RackModelRevision.created_at)
+        stmt.order_by(RackModelRevision.created_at, RackModelRevision.id)
         .offset(pagination.offset)
         .limit(pagination.limit)
     )
@@ -243,7 +248,10 @@ async def list_equipment_models(
     total = (await db.execute(select(func.count()).select_from(EquipmentModel))).scalar_one()
     rows = (
         await db.execute(
-            select(EquipmentModel).order_by(EquipmentModel.manufacturer).offset(pagination.offset).limit(pagination.limit)
+            select(EquipmentModel)
+            .order_by(EquipmentModel.manufacturer, EquipmentModel.model_name, EquipmentModel.id)
+            .offset(pagination.offset)
+            .limit(pagination.limit)
         )
     ).scalars().all()
     return Page(items=list(rows), total=total, limit=pagination.limit, offset=pagination.offset)
@@ -294,6 +302,10 @@ async def list_equipment_model_revisions(
         )
     ).scalar_one()
     rows = (
-        await db.execute(stmt.order_by(EquipmentModelRevision.created_at).offset(pagination.offset).limit(pagination.limit))
+        await db.execute(
+            stmt.order_by(EquipmentModelRevision.created_at, EquipmentModelRevision.id)
+            .offset(pagination.offset)
+            .limit(pagination.limit)
+        )
     ).scalars().all()
     return Page(items=list(rows), total=total, limit=pagination.limit, offset=pagination.offset)
