@@ -6,7 +6,10 @@ inventory against the reviewed baseline in route_authz_baseline.py. It needs no 
 FastAPI-internals dependency (deliberate, isolated here, fail-closed):
   * FastAPI < 0.15x flattens `include_router` into plain `APIRoute` objects in `app.routes`.
   * FastAPI >= 0.15x keeps lazy `_IncludedRouter` nodes whose `effective_candidates()` yield `_EffectiveRouteContext`
-    objects (private API, observed in 0.156.x). Both expose `.path`, `.methods`, `.dependant`, `.include_in_schema`.
+    objects (observed in 0.156.x–0.168.4). In FastAPI >= 0.168.5, `type(route) is APIRoute` entries are deferred as
+    `_APIRouteCandidate(original_route, compiled_path)` until materialized via the parent `_IncludedRouter._get_api_route_context(candidate)`.
+    Resolved operation contexts expose full prefixed `.path`, `.methods`, effective `.dependant` (including router-level
+    dependencies), and effective `.include_in_schema`.
   The public `app.openapi()` document cannot show permission codes, so the dependency tree is walked. `fastapi_contract_problems`
   and the `traversal_matches_openapi` check make any upstream change fail loudly instead of letting the guard inspect less than
   is served. Permission codes are read from the closure of `require_permission` / `require_catalog_administrator`
@@ -38,7 +41,27 @@ PATH_PARAMETER = re.compile(r"\{[^}]*\}")
 
 
 def _is_operation(route: Any) -> bool:
-    return hasattr(route, "dependant") and hasattr(route, "methods") and hasattr(route, "include_in_schema")
+    return (
+        getattr(route, "dependant", None) is not None
+        and bool(getattr(route, "methods", None))
+        and hasattr(route, "include_in_schema")
+        and getattr(route, "starlette_route", None) is None
+    )
+
+
+def _surface_label(route: Any) -> str:
+    starlette_route = getattr(route, "starlette_route", None)
+    target = route if starlette_route is None else starlette_route
+    return getattr(target, "path", None) or repr(target)
+
+
+def _resolve_candidate(parent: Any, candidate: Any) -> Any:
+    """Materialize FastAPI 0.168.5+ lazy `_APIRouteCandidate` nodes via the parent `_IncludedRouter`."""
+    if hasattr(candidate, "original_route") and hasattr(candidate, "compiled_path") and not _is_operation(candidate):
+        resolver = getattr(parent, "_get_api_route_context", None)
+        if callable(resolver):
+            return resolver(candidate)
+    return candidate
 
 
 def is_builtin_docs(route: Any) -> bool:
@@ -59,7 +82,12 @@ def walk(routes: Any) -> Iterator[Any]:
         if isinstance(route, APIRoute) or _is_operation(route):
             yield route
         elif hasattr(route, "effective_candidates"):
-            yield from walk(route.effective_candidates())
+            for candidate in route.effective_candidates():
+                resolved = _resolve_candidate(route, candidate)
+                if hasattr(resolved, "effective_candidates"):
+                    yield from walk([resolved])
+                else:
+                    yield resolved
         else:
             yield route  # not classifiable: reported by `unserved_surface`
 
@@ -156,7 +184,7 @@ def check(app: Any) -> dict[str, list[str]]:
     listed = {(m.upper(), p) for p, item in app.openapi()["paths"].items() for m in item if m.upper() in HTTP}
     known_codes = set(DEFAULT_ROLE_PERMISSIONS["Administrator"])
     operations = [r for r in walk(app.routes) if _is_operation(r)]
-    stray = [getattr(r, "path", repr(r)) for r in walk(app.routes) if not _is_operation(r) and not is_builtin_docs(r)]
+    stray = [_surface_label(r) for r in walk(app.routes) if not _is_operation(r) and not is_builtin_docs(r)]
     hidden = [r.path for r in operations if not r.include_in_schema]
     public = {op for op, (kind, _c) in live.items() if kind == "public"}
     manual = {op for op, (kind, _c) in live.items() if kind == "manual"}
