@@ -55,8 +55,8 @@ export function RacksPage() {
         const depth = Number(depthMm);
         const model = await findOrCreateModel(listRackModels, createRackModel, manufacturer.trim(), modelName.trim());
         const revision = await findOrCreateRevision(
-          () => listRackModelRevisions(model.id),
-          (r) => r.height_u === height && r.width_mm === width && r.depth_mm === depth,
+          (limit, offset) => listRackModelRevisions(model.id, limit, offset),
+          (r) => r.height_u === height && r.width_mm === width && r.depth_mm === depth && r.weight_capacity_kg === null,
           () => createRackModelRevision(model.id, { height_u: height, width_mm: width, depth_mm: depth }),
         );
         operation.state.revisionId = revision.id;

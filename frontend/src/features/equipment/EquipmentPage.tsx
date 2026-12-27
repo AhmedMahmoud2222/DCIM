@@ -73,7 +73,7 @@ export function EquipmentPage() {
       if (operation.state.revisionId === undefined) {
         const model = await findOrCreateModel(listEquipmentModels, createEquipmentModel, manufacturer.trim(), modelName.trim());
         const revision = await findOrCreateRevision(
-          () => listEquipmentModelRevisions(model.id),
+          (limit, offset) => listEquipmentModelRevisions(model.id, limit, offset),
           (r) => r.height_u === null && r.width_mm === null && r.depth_mm === null && r.weight_kg === null,
           () => createEquipmentModelRevision(model.id),
         );

@@ -7,6 +7,7 @@ import * as equipmentApi from "@/features/equipment/api";
 import * as racksApi from "@/features/racks/api";
 import * as managedAssetApi from "@/features/managed-assets/api";
 import { DEFAULT_LIFECYCLE_SETTINGS } from "@/features/managed-assets/useLifecycleSettings";
+import { ApiError } from "@/lib/apiClient";
 import { CurrentUser } from "@/lib/authStore";
 import { ADMINISTRATOR_TEST_USER, renderWithProviders, VIEWER_TEST_USER } from "@/test/renderWithProviders";
 import { Equipment, Page, Rack } from "@/types";
@@ -87,7 +88,12 @@ describe("EquipmentPage Idempotency-Key (issue #338)", () => {
   // Constraint-aware fake catalog: mirrors UNIQUE(manufacturer, model_name) on equipment_model.
   type FakeModel = { id: string; manufacturer: string; model_name: string; created_at: string };
   type FakeRevision = {
-    id: string; equipment_model_id: string; height_u: null; width_mm: null; depth_mm: null; weight_kg: null;
+    id: string;
+    equipment_model_id: string;
+    height_u: number | null;
+    width_mm: number | null;
+    depth_mm: number | null;
+    weight_kg: number | null;
   };
   let models: FakeModel[] = [];
   let revisions: FakeRevision[] = [];
@@ -95,12 +101,13 @@ describe("EquipmentPage Idempotency-Key (issue #338)", () => {
     models = [];
     revisions = [];
     vi.mocked(equipmentApi.listEquipmentModels).mockImplementation(async () => mockPage(models) as never);
-    vi.mocked(equipmentApi.listEquipmentModelRevisions).mockImplementation(
-      async (id: string) => mockPage(revisions.filter((r) => r.equipment_model_id === id)) as never,
-    );
+    vi.mocked(equipmentApi.listEquipmentModelRevisions).mockImplementation(async (id: string, limit = 200, offset = 0) => {
+      const matching = revisions.filter((r) => r.equipment_model_id === id);
+      return { items: matching.slice(offset, offset + limit), total: matching.length, limit, offset } as never;
+    });
     vi.mocked(equipmentApi.createEquipmentModel).mockImplementation(async (manufacturer: string, model_name: string) => {
       if (models.some((m) => m.manufacturer === manufacturer && m.model_name === model_name)) {
-        throw new Error("uq_equipment_model_manufacturer_model_name violated");
+        throw new ApiError(409, "Conflict", "The request conflicts with an existing resource or constraint.", null);
       }
       const m = { id: `model-${models.length + 1}`, manufacturer, model_name, created_at: "" };
       models.push(m);
@@ -284,6 +291,7 @@ describe("EquipmentPage Idempotency-Key (issue #338)", () => {
     await waitFor(() => expect(equipmentApi.createEquipment).toHaveBeenCalledTimes(2));
     expect(equipmentApi.createEquipmentModel).not.toHaveBeenCalled();
     expect(models).toHaveLength(201);
+    expect(revisions).toHaveLength(1);
     expect(revisions.every((r) => r.equipment_model_id === "model-target")).toBe(true);
     const calls = vi.mocked(equipmentApi.createEquipment).mock.calls;
     expect(calls[1][1]).not.toBe(calls[0][1]);
@@ -297,7 +305,7 @@ describe("EquipmentPage Idempotency-Key (issue #338)", () => {
     installPagedModelList();
     vi.mocked(equipmentApi.createEquipmentModel).mockImplementation(async () => {
       models.push(hidden);
-      throw new Error("unique constraint violated");
+      throw new ApiError(409, "Conflict", "The request conflicts with an existing resource or constraint.", null);
     });
     renderWithProviders(<EquipmentPage />, { user: creator });
 
@@ -305,5 +313,31 @@ describe("EquipmentPage Idempotency-Key (issue #338)", () => {
     await waitFor(() => expect(equipmentApi.createEquipment).toHaveBeenCalledTimes(1));
     expect(equipmentApi.createEquipmentModel).toHaveBeenCalledTimes(1);
     expect(revisions[0].equipment_model_id).toBe("model-target");
+  });
+
+  it("reuses a matching revision that lives beyond the first revision page", async () => {
+    const user = userEvent.setup();
+    vi.mocked(equipmentApi.createEquipment).mockResolvedValue(created);
+    models.push({ id: "model-target", manufacturer: "Acme", model_name: "X1", created_at: "" });
+    for (let i = 0; i < 201; i++) {
+      const target = i === 200;
+      revisions.push({
+        id: target ? "rev-target" : `rev-filler-${i}`,
+        equipment_model_id: "model-target",
+        height_u: target ? null : 1,
+        width_mm: null,
+        depth_mm: null,
+        weight_kg: null,
+      });
+    }
+    renderWithProviders(<EquipmentPage />, { user: creator });
+
+    await submit(user);
+    await waitFor(() => expect(equipmentApi.createEquipment).toHaveBeenCalledTimes(1));
+    expect(equipmentApi.createEquipmentModel).not.toHaveBeenCalled();
+    expect(equipmentApi.createEquipmentModelRevision).not.toHaveBeenCalled();
+    expect(equipmentApi.listEquipmentModelRevisions).toHaveBeenCalledWith("model-target", 200, 200);
+    expect(revisions).toHaveLength(201);
+    expect(vi.mocked(equipmentApi.createEquipment).mock.calls[0][0].model_revision_id).toBe("rev-target");
   });
 });

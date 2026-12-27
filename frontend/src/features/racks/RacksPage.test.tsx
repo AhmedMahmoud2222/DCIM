@@ -6,6 +6,7 @@ import * as api from "@/features/racks/api";
 import * as managedAssetApi from "@/features/managed-assets/api";
 import { RacksPage } from "@/features/racks/RacksPage";
 import { ADMINISTRATOR_TEST_USER, renderWithProviders, VIEWER_TEST_USER } from "@/test/renderWithProviders";
+import { ApiError } from "@/lib/apiClient";
 import { CurrentUser } from "@/lib/authStore";
 import { Page, Rack, Room } from "@/types";
 
@@ -82,26 +83,34 @@ describe("RacksPage Idempotency-Key (issue #338)", () => {
   // Constraint-aware fake catalog: mirrors UNIQUE(manufacturer, model_name) on rack_model.
   // Rows persist across attempts within a test, like the real database.
   type FakeModel = { id: string; manufacturer: string; model_name: string; created_at: string };
-  type FakeRevision = { id: string; rack_model_id: string; height_u: number; width_mm: number; depth_mm: number };
+  type FakeRevision = {
+    id: string;
+    rack_model_id: string;
+    height_u: number;
+    width_mm: number;
+    depth_mm: number;
+    weight_capacity_kg: number | null;
+  };
   let models: FakeModel[] = [];
   let revisions: FakeRevision[] = [];
   function installFakeCatalog() {
     models = [];
     revisions = [];
     vi.mocked(api.listRackModels).mockImplementation(async () => mockPage(models) as never);
-    vi.mocked(api.listRackModelRevisions).mockImplementation(
-      async (id: string) => mockPage(revisions.filter((r) => r.rack_model_id === id)) as never,
-    );
+    vi.mocked(api.listRackModelRevisions).mockImplementation(async (id: string, limit = 200, offset = 0) => {
+      const matching = revisions.filter((r) => r.rack_model_id === id);
+      return { items: matching.slice(offset, offset + limit), total: matching.length, limit, offset } as never;
+    });
     vi.mocked(api.createRackModel).mockImplementation(async (manufacturer: string, model_name: string) => {
       if (models.some((m) => m.manufacturer === manufacturer && m.model_name === model_name)) {
-        throw new Error("uq_rack_model_manufacturer_model_name violated");
+        throw new ApiError(409, "Conflict", "The request conflicts with an existing resource or constraint.", null);
       }
       const m = { id: `model-${models.length + 1}`, manufacturer, model_name, created_at: "" };
       models.push(m);
       return m as never;
     });
     vi.mocked(api.createRackModelRevision).mockImplementation(async (rack_model_id: string, body) => {
-      const r = { id: `rev-${revisions.length + 1}`, rack_model_id, ...body };
+      const r = { id: `rev-${revisions.length + 1}`, rack_model_id, weight_capacity_kg: null, ...body };
       revisions.push(r);
       return r as never;
     });
@@ -294,6 +303,7 @@ describe("RacksPage Idempotency-Key (issue #338)", () => {
     await waitFor(() => expect(api.createRack).toHaveBeenCalledTimes(2));
     expect(api.createRackModel).not.toHaveBeenCalled();
     expect(models).toHaveLength(201);
+    expect(revisions).toHaveLength(1);
     expect(revisions.every((r) => r.rack_model_id === "model-target")).toBe(true);
     const calls = vi.mocked(api.createRack).mock.calls;
     expect(calls[1][1]).not.toBe(calls[0][1]);
@@ -307,7 +317,7 @@ describe("RacksPage Idempotency-Key (issue #338)", () => {
     installPagedModelList();
     vi.mocked(api.createRackModel).mockImplementation(async () => {
       models.push(hidden);
-      throw new Error("unique constraint violated");
+      throw new ApiError(409, "Conflict", "The request conflicts with an existing resource or constraint.", null);
     });
     renderWithProviders(<RacksPage />, { user: creator });
 
@@ -315,5 +325,54 @@ describe("RacksPage Idempotency-Key (issue #338)", () => {
     await waitFor(() => expect(api.createRack).toHaveBeenCalledTimes(1));
     expect(api.createRackModel).toHaveBeenCalledTimes(1);
     expect(revisions[0].rack_model_id).toBe("model-target");
+  });
+
+  it("does not reuse a revision with matching dimensions when weight_capacity_kg is non-null", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.createRack).mockResolvedValue(created);
+    models.push({ id: "model-1", manufacturer: "Acme", model_name: "R1", created_at: "" });
+    revisions.push({
+      id: "rev-weighted",
+      rack_model_id: "model-1",
+      height_u: 42,
+      width_mm: 600,
+      depth_mm: 1000,
+      weight_capacity_kg: 1000,
+    });
+    renderWithProviders(<RacksPage />, { user: creator });
+
+    await submit(user);
+    await waitFor(() => expect(api.createRack).toHaveBeenCalledTimes(1));
+    expect(api.createRackModel).not.toHaveBeenCalled();
+    expect(api.createRackModelRevision).toHaveBeenCalledTimes(1);
+    expect(revisions).toHaveLength(2);
+    expect(revisions[1].weight_capacity_kg).toBeNull();
+    expect(vi.mocked(api.createRack).mock.calls[0][0].model_revision_id).toBe("rev-2");
+  });
+
+  it("reuses a matching revision that lives beyond the first revision page", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.createRack).mockResolvedValue(created);
+    models.push({ id: "model-target", manufacturer: "Acme", model_name: "R1", created_at: "" });
+    for (let i = 0; i < 201; i++) {
+      const target = i === 200;
+      revisions.push({
+        id: target ? "rev-target" : `rev-filler-${i}`,
+        rack_model_id: "model-target",
+        height_u: target ? 42 : 24,
+        width_mm: 600,
+        depth_mm: 1000,
+        weight_capacity_kg: null,
+      });
+    }
+    renderWithProviders(<RacksPage />, { user: creator });
+
+    await submit(user);
+    await waitFor(() => expect(api.createRack).toHaveBeenCalledTimes(1));
+    expect(api.createRackModel).not.toHaveBeenCalled();
+    expect(api.createRackModelRevision).not.toHaveBeenCalled();
+    expect(api.listRackModelRevisions).toHaveBeenCalledWith("model-target", 200, 200);
+    expect(revisions).toHaveLength(201);
+    expect(vi.mocked(api.createRack).mock.calls[0][0].model_revision_id).toBe("rev-target");
   });
 });

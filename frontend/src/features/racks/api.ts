@@ -7,8 +7,8 @@ export const getRackElevation = (id: string) => apiFetch<RackElevation>(`/racks/
 export const listRooms = () => apiFetch<Page<Room>>("/rooms?limit=200");
 export const listRackModels = (limit = 200, offset = 0) =>
   apiFetch<Page<RackModel>>(`/rack-models?limit=${limit}&offset=${offset}`);
-export const listRackModelRevisions = (rackModelId: string) =>
-  apiFetch<Page<RackModelRevision>>(`/rack-models/${rackModelId}/revisions?limit=200`);
+export const listRackModelRevisions = (rackModelId: string, limit = 200, offset = 0) =>
+  apiFetch<Page<RackModelRevision>>(`/rack-models/${rackModelId}/revisions?limit=${limit}&offset=${offset}`);
 
 export interface CreateRackInput {
   asset_tag: string;
