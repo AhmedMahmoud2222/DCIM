@@ -9,7 +9,7 @@
 | Service | Role | Key checks |
 |---|---|---|
 | PostgreSQL 16 | Authoritative inventory, topology, catalog, telemetry mapping/cache, audit and outbox | Connections, storage, migrations, table ownership, backups and recovery |
-| Redis 7 | Celery broker/result backend, login throttling and a readiness dependency | Connectivity, memory policy and persistence appropriate for the environment |
+| Redis 7 | Celery broker/result backend, login throttling and a readiness dependency | Connectivity, memory policy and persistence appropriate for the environment; see [Redis and Celery runtime semantics](#redis-and-celery-runtime-semantics) |
 | FastAPI | Versioned `/api/v1` HTTP API | Liveness, dependency readiness, authenticated endpoints, app errors |
 | Celery worker and beat | Background jobs and scheduling | Queue depth, failed tasks, retry/dead-letter behavior and worker availability |
 | React/Vite build | Operator and Administrator UI | Auth flow, API proxy/ingress, content security, browser regression tests |
@@ -17,6 +17,41 @@
 | Local catalog graphic storage | Content-addressed catalog graphics if the local storage backend is configured | Persistent volumes, media backup, controlled serving permissions |
 
 Check `docker-compose.yml`, `backend/Dockerfile`, `frontend/Dockerfile` and your environment configuration for actual service names, volume mappings and ports. The repository's Compose path is a development/reference deployment; do not assume it supplies an external TLS terminator, HA database, centralized secret manager or disaster-recovery solution.
+
+### Redis and Celery runtime semantics
+
+This section records what the source and checked-in Compose files say. It is not a statement about any deployed environment, and no container was started to write it. The decision record is [ADR-0014](architecture/ADR-0014-celery-redis-operational-envelope.md); per-task detail is in the [delivery and recovery matrix](architecture/CELERY_TASK_DELIVERY_RECOVERY_MATRIX.md); capacity is in the [capacity envelope](architecture/CELERY_REDIS_CAPACITY_ENVELOPE.md). Labels: SOURCE VERIFIED, UNVERIFIED, UNKNOWN.
+
+**What the four signals mean.** Each answers a different question, and none implies the next.
+
+| Signal | Source | What it shows | What it does not show |
+|---|---|---|---|
+| API readiness (`GET /api/v1/health/ready`) | `backend/app/api/v1/health.py` | PostgreSQL answers `SELECT 1` and Redis answers PING (2 s connect timeout). Returns 503 if either fails. SOURCE VERIFIED | Worker or beat presence, queue depth, task success |
+| Broker connectivity | Same Redis PING, plus the `celery inspect ping` container checks | The API can reach Redis. A worker or beat container answers a remote-control ping. SOURCE VERIFIED (configuration) | That a task will run or finish. Whether `inspect ping` fails during a Redis outage is UNVERIFIED |
+| Worker availability | Compose health check on `celery@$HOSTNAME` | One worker process answers a ping | That its queues are drained or that tasks complete |
+| Task completion | PostgreSQL job rows (status, attempts, lease columns) | Per-job state for pipelines that have a job table | Floor-plan content (carried in the message) and tasks with no job table |
+
+`/api/v1/health/live` never depends on PostgreSQL or Redis.
+
+**Redis dependency.** Redis carries the Celery broker and result backend, the login throttle and the readiness probe. The login throttle fails open: when Redis is unreachable, sign-in proceeds without rate limiting and logs `auth.login_throttle_unavailable`. SOURCE VERIFIED. Redis persistence and memory policy are not set in either Compose file, so what survives a Redis restart is UNKNOWN.
+
+**Worker failure.** With one worker service, a stopped worker means no background task runs. Worker availability is outside the readiness probe: `/health/ready` checks only PostgreSQL and Redis, so it may remain successful while the worker is stopped, provided those two checks pass. Messages for consumed queues wait in Redis if Redis retains them, which is UNKNOWN because persistence is not configured. Early acknowledgement is the Celery default and the application does not override it, so a worker killed mid-task loses that message. For bulk-import commit, catalog extraction, power reports, notifications, ITSM and the outbox, the source contains an expected recovery mechanism: a PostgreSQL row with a lease or status column, plus a beat sweeper that re-dispatches eligible rows. Recovery through that mechanism is expected only if all of the following hold: the durable row exists and is eligible, beat is running, Redis is available to accept the dispatch, a worker is available, and the claim succeeds. Actual recovery outcomes and timing are UNVERIFIED until controlled fault testing; no such test was run for this guide. Floor-plan import and bulk-import parse have no sweeper; a job there may stay `queued`, `parsing` or `uploaded`, and the only path found is for the user to resubmit. The code paths are SOURCE VERIFIED.
+
+**Beat failure.** With beat stopped, none of the 14 scheduled tasks run, including every sweeper, and `/health/ready` may remain successful. Scheduled outbox dispatch, notification and ITSM redispatch, stuck-job requeue and retention all pause. Whether ticks missed during an outage run later is UNVERIFIED. Do not run a second beat process: duplicate scheduled dispatch is UNVERIFIED.
+
+**Dispatch failure at the API.** Bulk-import upload and power-report request mark the job failed and return 502 when the broker rejects the message. Catalog extraction, notification and ITSM dispatch log the failure and rely on a sweeper. Floor-plan import upload has no local handler at the `.delay()` call sites and leaves the job `queued`. SOURCE VERIFIED.
+
+**Development Compose versus checked-in production Compose.** Both run the same single worker, single beat and unprofiled `clamav`. The production overlay (`docker-compose.production.yml`, applied with `-f docker-compose.yml -f docker-compose.production.yml`) adds `--prefetch-multiplier=1` and `--max-tasks-per-child=100` to the worker, publishes Redis only on `127.0.0.1:6379`, sets `ENVIRONMENT: production` on the services it lists, and adds restart policies and log rotation. The development file publishes Redis on all host interfaces (`6379:6379`). SOURCE VERIFIED.
+
+**Deployed configuration is unverified.** The overlay may not match what runs on a host. Record the real worker command, concurrency, Redis persistence, Redis memory limit and image digests in the [deployment evidence register](#deployment-evidence-register) before relying on this section.
+
+**Mandatory production ClamAV.** `CATALOG_PDF_SCAN_MODE` defaults to `required`. With `ENVIRONMENT=production` the settings validator refuses any other value, so the API, worker and beat fail to start rather than run unscanned (`backend/app/core/config.py`). In `required` mode a scanner outage makes datasheet upload fail closed. The `clamav` service has no Compose `profiles` entry in either file; do not add one to the production path. SOURCE VERIFIED. Whether the overlay's environment merge keeps the base file's `CATALOG_PDF_SCAN_MODE` and `CLAMD_HOST` values was not checked with `docker compose config`; the production validator makes the first moot, the second is UNVERIFIED.
+
+**Three configuration layers.** Keep these apart when reading any Celery statement: (1) the development `docker-compose.yml` (worker `:146`, beat `:171`), (2) the checked-in `docker-compose.production.yml` (worker `:176`, beat `:206`), and (3) the effective deployed runtime, which is UNVERIFIED. The table in [ADR-0014](architecture/ADR-0014-celery-redis-operational-envelope.md#three-configuration-layers) lists flags per layer.
+
+**Ephemeral beat schedule.** Beat writes `/tmp/celerybeat-schedule` inside the container in both Compose files. Replacing the beat container starts with an empty schedule file, and beat rebuilds the 14 interval entries from source. Whether a replacement delays the next tick of a daily task is UNVERIFIED. For deployments that need a persisted beat schedule, see the beat paragraph in the Compose smoke validation section below.
+
+**Capacity is UNKNOWN until S6.** Single-host capacity is UNKNOWN and UNMEASURED. No throughput, latency, memory or recovery-time figure exists, and none is published here. The [capacity envelope](architecture/CELERY_REDIS_CAPACITY_ENVELOPE.md) holds the reproducible measurement protocol and the list of target dimensions whose values the owner sets after an authorized staging benchmark. Do not quote a figure from this guide.
 
 ### Reproduced Compose configuration blocker — 2026-09-26
 

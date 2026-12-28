@@ -26,7 +26,7 @@
 - **Network discovery:** [Issue #101 profile/discovery implementation](implementation/ISSUE_101_NETWORK_PROFILES_DISCOVERY.md), [supported profile contract](implementation/ISSUE_101_SUPPORTED_PROFILES.md).
 - **Cooling, digital twin and CFD:** [Cooling/thermal implementation](implementation/ISSUE_105_COOLING_THERMAL.md), [CFD implementation scope](implementation/ISSUE_106_CFD_THERMAL_ANALYSIS.md), [solver ADR](architecture/ADR-0013-cfd-solver-selection.md), [CFD input contract](architecture/CFD_INPUT_CONTRACT_V1.md), [verification policy](architecture/CFD_VERIFICATION_VALIDATION_POLICY.md).
 - **AI operations:** [Issue #107 implementation overview](implementation/ISSUE_107_AI_OPERATIONS.md), [data-quality/predictive design](implementation/ISSUE_107_DATA_QUALITY_AND_PREDICTIVE.md), [read-only assistant contract](implementation/ISSUE_107_M2_READONLY_ASSISTANT.md). **Design contracts must not be presented as deployed capabilities.**
-- **Architecture and CI decisions:** [Physical-units ADR](architecture/ADR-0012-canonical-physical-units.md), [orchestration controller reliability](architecture/ORCHESTRATION_CONTROLLER_RELIABILITY_SPEC.md), [CI architecture ADR](ci/CI_ARCHITECTURE_ADR.md).
+- **Architecture and CI decisions:** [Physical-units ADR](architecture/ADR-0012-canonical-physical-units.md), [orchestration controller reliability](architecture/ORCHESTRATION_CONTROLLER_RELIABILITY_SPEC.md), [CI architecture ADR](ci/CI_ARCHITECTURE_ADR.md), [Celery/Redis ADR](architecture/ADR-0014-celery-redis-operational-envelope.md) with its [task delivery and recovery matrix](architecture/CELERY_TASK_DELIVERY_RECOVERY_MATRIX.md) and [capacity envelope](architecture/CELERY_REDIS_CAPACITY_ENVELOPE.md).
 
 ## Operations and security — authoritative detail
 

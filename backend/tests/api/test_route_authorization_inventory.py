@@ -110,3 +110,118 @@ def test_duplicate_registrations_are_found_regardless_of_order_or_codes(registra
 def test_distinct_operations_are_not_duplicates():
     legitimate = mini_app(("/x", "GET", True), ("/x", "POST", True), ("/x/{a}", "GET", True), ("/x/compare", "GET", True))
     assert find_duplicates(legitimate) == []
+
+
+def test_nested_include_router_preserves_prefix_and_router_level_dependencies():
+    from fastapi import APIRouter
+
+    from tests.api.route_authz_guard import operations
+
+    nested = FastAPI()
+    inner = APIRouter()
+
+    @inner.get("/items")
+    def list_items():
+        return []
+
+    outer = APIRouter()
+    outer.include_router(inner, prefix="/inner", dependencies=[Depends(require_permission("rack:read"))])
+    nested.include_router(outer, prefix="/outer", dependencies=[Depends(require_permission("equipment:read"))])
+
+    assert operations(nested) == [(("GET", "/outer/inner/items"), ("permission", ("equipment:read", "rack:read")))]
+
+
+def test_include_router_hidden_from_schema_is_reported():
+    from fastapi import APIRouter
+
+    hidden_app = FastAPI(openapi_url="/api/v1/openapi.json")
+    router = APIRouter()
+
+    @router.get("/secret")
+    def secret():
+        return {}
+
+    hidden_app.include_router(router, prefix="/api", include_in_schema=False)
+    assert check(hidden_app)["unserved_surface"] == ["hidden from OpenAPI /api/secret"]
+
+
+def test_mount_and_websocket_inside_include_router_are_not_silently_dropped():
+    from fastapi import APIRouter
+    from starlette.applications import Starlette
+    from starlette.responses import JSONResponse
+    from starlette.routing import Mount, Route, WebSocketRoute
+
+    async def leaked(request):
+        return JSONResponse({})
+
+    async def socket(websocket):
+        await websocket.close()
+
+    router_app = FastAPI()
+    router = APIRouter()
+    router.routes.append(Mount("/mnt", app=Starlette(routes=[Route("/s", leaked)])))
+    router.routes.append(WebSocketRoute("/ws", socket))
+    router_app.include_router(router, prefix="/outer")
+
+    surface = check(router_app)["unserved_surface"]
+    assert "unclassifiable route/mount /outer/mnt" in surface
+    assert "unclassifiable route/mount /outer/ws" in surface
+
+
+def test_duplicate_operations_inside_include_router_are_detected():
+    from fastapi import APIRouter
+
+    dup_app = FastAPI()
+    router = APIRouter()
+
+    @router.get("/x")
+    def protected(ctx=Depends(require_permission("rack:read"))):
+        return {}
+
+    @router.get("/x")
+    def open_dup():
+        return {}
+
+    dup_app.include_router(router, prefix="/api")
+    assert find_duplicates(dup_app)
+
+
+def test_unresolvable_lazy_candidate_fails_closed():
+    from types import SimpleNamespace
+
+    class FakeIncludedRouter:
+        def effective_candidates(self):
+            return [SimpleNamespace(original_route=object(), compiled_path=(None, "/x", {}))]
+
+    class FakeApp:
+        routes = [FakeIncludedRouter()]
+
+        def openapi(self):
+            return {"paths": {}}
+
+    result = check(FakeApp())
+    assert result["fastapi_contract"]
+    assert result["unserved_surface"]
+
+
+def test_empty_methods_context_is_reported_as_unserved_surface():
+    from types import SimpleNamespace
+
+    empty_methods_ctx = SimpleNamespace(
+        path="",
+        methods=set(),
+        include_in_schema=True,
+        dependant=object(),
+        starlette_route=None,
+        frontend_prefix="/spa",
+    )
+
+    class FakeApp:
+        routes = [empty_methods_ctx]
+
+        def openapi(self):
+            return {"paths": {}}
+
+    result = check(FakeApp())
+    assert result["fastapi_contract"]
+    assert any("/spa" in entry for entry in result["unserved_surface"])

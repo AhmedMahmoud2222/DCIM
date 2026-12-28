@@ -2,6 +2,10 @@
 
 import json
 import os
+import subprocess
+import tempfile
+import time
+from pathlib import Path
 
 import pytest
 
@@ -120,23 +124,90 @@ def test_child_has_no_credentials_no_network_and_no_filesystem_write_access():
     assert not os.path.exists("/tmp/spatial_probe_should_not_exist.txt")
 
 
-def test_no_temp_files_or_processes_are_left_behind_after_failures():
-    import glob
-    import subprocess
+def _configure_sandbox_tempdir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    sandbox_tmp = tmp_path / "spatial_sandbox_tmp"
+    sandbox_tmp.mkdir()
+    for var in ("TMPDIR", "TEMP", "TMP"):
+        monkeypatch.setenv(var, str(sandbox_tmp))
+    # conftest.py calls tempfile.mkdtemp at import time, caching tempfile.tempdir.
+    monkeypatch.setattr(tempfile, "tempdir", str(sandbox_tmp))
+    return sandbox_tmp
 
-    before = set(glob.glob("/tmp/*"))
-    for _ in range(3):
-        with pytest.raises(ParseFailure):
-            parse_in_sandbox(fx.rack_row_dxf(2), "dxf", limits=ParserLimits(wall_seconds=0.01))
-    assert set(glob.glob("/tmp/*")) <= before | {p for p in glob.glob("/tmp/*") if "pytest" in p or "dcim-test" in p}
-    import time
 
-    deadline = time.monotonic() + 3
+def _assert_no_sandbox_temp_leftovers(sandbox_tmp: Path) -> None:
+    leftovers = sorted(p.relative_to(sandbox_tmp).as_posix() for p in sandbox_tmp.rglob("*"))
+    assert leftovers == [], f"Unexpected sandbox temp files left behind: {leftovers}"
+
+
+def _assert_no_worker_processes(timeout_seconds: float = 3.0) -> None:
+    deadline = time.monotonic() + timeout_seconds
     while True:  # the killed process group is reaped promptly; allow the kernel a moment to drop the entries
         leftovers = subprocess.run(
-            ["pgrep", "-f", r"^[^ ]*python[^ ]* -m app\.application\.spatial_import\.worker"], capture_output=True, text=True, check=False
+            ["pgrep", "-f", r"^[^ ]*python[^ ]* -m app\.application\.spatial_import\.worker"],
+            capture_output=True,
+            text=True,
+            check=False,
         ).stdout.split()
         if not leftovers or time.monotonic() > deadline:
             break
         time.sleep(0.1)
     assert leftovers == []
+
+
+def test_no_temp_files_or_processes_are_left_behind_after_failures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sandbox_tmp = _configure_sandbox_tempdir(tmp_path, monkeypatch)
+    for _ in range(3):
+        with pytest.raises(ParseFailure):
+            parse_in_sandbox(fx.rack_row_dxf(2), "dxf", limits=ParserLimits(wall_seconds=0.01))
+    _assert_no_sandbox_temp_leftovers(sandbox_tmp)
+    _assert_no_worker_processes()
+
+
+def test_cleanup_check_ignores_unrelated_temp_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    outer_tmp = tempfile.gettempdir()
+    sandbox_tmp = _configure_sandbox_tempdir(tmp_path, monkeypatch)
+    real_run = runner.run_sandboxed_child
+    unrelated_outer: Path | None = None
+
+    def _run_with_unrelated_tmp_noise(*args, **kwargs):
+        nonlocal unrelated_outer
+        fd, created_path = tempfile.mkstemp(prefix="runc-process-unrelated-", dir=outer_tmp)
+        os.close(fd)
+        unrelated_outer = Path(created_path)
+        (tmp_path / "unrelated-sibling.tmp").write_text("unrelated")
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr(runner, "run_sandboxed_child", _run_with_unrelated_tmp_noise)
+    try:
+        with pytest.raises(ParseFailure):
+            parse_in_sandbox(fx.rack_row_dxf(2), "dxf", limits=ParserLimits(wall_seconds=0.01))
+        assert unrelated_outer is not None and unrelated_outer.exists()
+        assert (tmp_path / "unrelated-sibling.tmp").exists()
+        _assert_no_sandbox_temp_leftovers(sandbox_tmp)
+        _assert_no_worker_processes()
+    finally:
+        if unrelated_outer is not None:
+            unrelated_outer.unlink(missing_ok=True)
+
+
+def test_cleanup_check_fails_when_sandbox_leaves_temp_files_behind(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sandbox_tmp = _configure_sandbox_tempdir(tmp_path, monkeypatch)
+    real_run = runner.run_sandboxed_child
+
+    def _run_with_sandbox_leak(*args, **kwargs):
+        with tempfile.NamedTemporaryFile(prefix="spatial-leak-", delete=False):
+            pass
+        leak_dir = Path(tempfile.mkdtemp(prefix="spatial-dir-leak-"))
+        (leak_dir / "orphan.tmp").write_text("leftover")
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr(runner, "run_sandboxed_child", _run_with_sandbox_leak)
+    with pytest.raises(ParseFailure):
+        parse_in_sandbox(fx.rack_row_dxf(2), "dxf", limits=ParserLimits(wall_seconds=0.01))
+    with pytest.raises(AssertionError) as exc:
+        _assert_no_sandbox_temp_leftovers(sandbox_tmp)
+    message = str(exc.value)
+    assert "spatial-leak-" in message
+    assert "spatial-dir-leak-" in message
+    assert "orphan.tmp" in message
+    _assert_no_worker_processes()
