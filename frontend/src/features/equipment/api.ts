@@ -14,9 +14,10 @@ import {
 export const listEquipment = (limit = 200, offset = 0) =>
   apiFetch<Page<Equipment>>(`/equipment?limit=${limit}&offset=${offset}`);
 export const getEquipment = (id: string) => apiFetch<Equipment>(`/equipment/${id}`);
-export const listEquipmentModels = () => apiFetch<Page<EquipmentModel>>("/equipment-models?limit=200");
-export const listEquipmentModelRevisions = (equipmentModelId: string) =>
-  apiFetch<Page<EquipmentModelRevision>>(`/equipment-models/${equipmentModelId}/revisions?limit=200`);
+export const listEquipmentModels = (limit = 200, offset = 0) =>
+  apiFetch<Page<EquipmentModel>>(`/equipment-models?limit=${limit}&offset=${offset}`);
+export const listEquipmentModelRevisions = (equipmentModelId: string, limit = 200, offset = 0) =>
+  apiFetch<Page<EquipmentModelRevision>>(`/equipment-models/${equipmentModelId}/revisions?limit=${limit}&offset=${offset}`);
 
 export interface CreateEquipmentInput {
   asset_tag: string;

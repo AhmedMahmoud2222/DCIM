@@ -7,7 +7,7 @@ import { getCatalogModel, listCatalogModels } from "@/features/catalog-designer/
 import { instantiateEquipment } from "@/features/equipment/api";
 import { listRacks, listRooms } from "@/features/racks/api";
 import { ApiError } from "@/lib/apiClient";
-import { newIdempotencyKey } from "@/lib/idempotencyKey";
+import { resolveSubmissionOperation, SubmissionOperationRef } from "@/lib/submissionOperation";
 import { PlacementType, Side } from "@/types";
 
 /** Phase 10B: instantiate a physical Equipment (and its ports/power inlets) from a
@@ -45,10 +45,13 @@ export function InstantiatePage() {
   const roomsQuery = useQuery({ queryKey: ["rooms"], queryFn: listRooms, enabled: wantsPlacement });
   const racksQuery = useQuery({ queryKey: ["racks"], queryFn: listRacks, enabled: wantsPlacement });
 
-  const idempotencyKeyRef = useRef<string | null>(null);
+  const operationRef: SubmissionOperationRef<object> = useRef(null);
   const instantiateMutation = useMutation({
     mutationFn: () => {
-      if (idempotencyKeyRef.current === null) idempotencyKeyRef.current = newIdempotencyKey();
+      const operation = resolveSubmissionOperation(
+        operationRef,
+        JSON.stringify([revisionId, assetTag.trim(), hostname.trim(), wantsPlacement, ...(wantsPlacement ? [roomId, rackId, uStart, uEnd, side] : [])]),
+      );
       return instantiateEquipment(
         {
           asset_tag: assetTag.trim(),
@@ -65,11 +68,11 @@ export function InstantiatePage() {
               }
             : {}),
         },
-        idempotencyKeyRef.current,
+        operation.key,
       );
     },
     onSuccess: (equipment) => {
-      idempotencyKeyRef.current = null;
+      operationRef.current = null;
       navigate(`/equipment/${equipment.id}`);
     },
   });
